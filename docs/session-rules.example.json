@@ -14,5 +14,9 @@
     "backoffMaxSec": 60,
     "passTimeoutSec": 180,
     "maxRetries": 10
+  },
+  "venueStops": {
+    "enabled": false,
+    "confirmations": 2
   }
 }

@@ -32,6 +32,18 @@ export const BLOCK_CODES = [
 /** Codes that hold the order for the owner's OK. */
 export const OK_CODES = ['ABOVE_OK_THRESHOLD', 'NEW_MARKET', 'TAKER_ORDER'] as const;
 
+/**
+ * Codes of the liquidation guard (src/gate/liquidation-gate.ts). They are their own lists: the guard runs next
+ * to the gate, only for a policy that sets minHealth, and its codes are merged into the same decision.
+ * BLOCK_CODES and OK_CODES above stay the gate's own rules.
+ */
+export const LIQ_BLOCK_CODES = ['HEALTH_UNKNOWN', 'ACCOUNT_BEING_LIQUIDATED', 'LIQ_BUFFER_LOW'] as const;
+export const LIQ_OK_CODES = ['LIQ_BUFFER_THIN'] as const;
+
+export type LiqBlockCode = (typeof LIQ_BLOCK_CODES)[number];
+export type LiqOkCode = (typeof LIQ_OK_CODES)[number];
+export type LiquidationCode = LiqBlockCode | LiqOkCode;
+
 export type BlockCode = (typeof BLOCK_CODES)[number];
 export type OkCode = (typeof OK_CODES)[number];
 export type RuleCode = BlockCode | OkCode;

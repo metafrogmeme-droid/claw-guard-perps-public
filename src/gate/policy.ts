@@ -11,6 +11,9 @@ const usdString = z
 
 const marketName = z.string().regex(/^[A-Z0-9]+-PERP$/, 'a market like "BTC-PERP"');
 
+/** Account health as a whole number, 0 (at the maintenance line) to 100 (no requirement). */
+const health = z.number().int().min(0).max(100);
+
 export const PolicySchema = z
   .object({
     version: z.literal(1),
@@ -44,8 +47,32 @@ export const PolicySchema = z
       /** What the kill switch does: cancel resting orders, and optionally reduce positions to zero. */
       flattenPositions: z.boolean(),
     }),
+    /**
+     * Liquidation guard, for a venue that reports account health (0-100). All three are optional and have no
+     * default: a policy without them hashes and behaves as before, and the guard and the keeper are off.
+     * An opening that would leave health below minHealth is blocked.
+     */
+    minHealth: health.optional(),
+    /** An opening that would leave health below this (and at or above minHealth) needs the owner's OK. */
+    okHealth: health.optional(),
+    /** Below this the keeper sends reduce-only orders until health is back at minHealth. */
+    reduceAtHealth: health.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((p, ctx) => {
+    const issue = (path: string, message: string): void => {
+      ctx.addIssue({ code: 'custom', path: [path], message });
+    };
+    if (p.minHealth === undefined) {
+      if (p.okHealth !== undefined) issue('okHealth', 'okHealth needs minHealth');
+      if (p.reduceAtHealth !== undefined) issue('reduceAtHealth', 'reduceAtHealth needs minHealth');
+      return;
+    }
+    if (p.okHealth !== undefined && p.okHealth < p.minHealth)
+      issue('okHealth', 'okHealth is below minHealth');
+    if (p.reduceAtHealth !== undefined && p.reduceAtHealth > p.minHealth)
+      issue('reduceAtHealth', 'reduceAtHealth is above minHealth');
+  });
 
 export type Policy = z.output<typeof PolicySchema>;
 export type PolicyInput = z.input<typeof PolicySchema>;

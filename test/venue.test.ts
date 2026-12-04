@@ -13,9 +13,15 @@ import {
   errorText,
   farFutureNs,
   resolveNetwork,
+  simMarkets,
+  toVenueLiquidations,
   toVenueMarket,
+  toVenueStops,
+  TRIGGER_AT_OR_ABOVE,
+  TRIGGER_AT_OR_BELOW,
   txUrl,
   type MarketRow,
+  type StopRow,
   type VenueMarket,
 } from '../src/venue/index.js';
 import { BTC, NOW, intent } from './fixtures.js';
@@ -32,6 +38,174 @@ const row: MarketRow = {
   markPriceUpdatedAt: String(NOW - 30),
   initialMarginBps: '500',
 };
+
+describe('venue stop rows (read-only listing for the reconcile)', () => {
+  const POOL = '0xABCDEF0000000000000000000000000000000001';
+  const pools = new Map([[POOL.toLowerCase(), 'BTC-PERP']]);
+  /** A pending reduce-only sell that fires at or below its trigger: a stop-loss for a long. */
+  const longStop: StopRow = {
+    id: '0xregistry_7',
+    isBid: false,
+    quantity: '260000',
+    triggerPrice: (76_000n * USD).toString(),
+    triggerOperator: TRIGGER_AT_OR_BELOW,
+    status: 'PENDING',
+    intent: 'reduceOnly',
+    market: { poolAddress: POOL },
+  };
+  /** A pending reduce-only buy that fires at or above its trigger: a stop-loss for a short. */
+  const shortStop: StopRow = {
+    ...longStop,
+    id: '0xregistry_8',
+    isBid: true,
+    triggerPrice: (79_000n * USD).toString(),
+    triggerOperator: TRIGGER_AT_OR_ABOVE,
+  };
+
+  it('keeps a stop-loss for a long and for a short, with id, market, trigger and quantity', () => {
+    expect(toVenueStops([longStop, shortStop], pools)).toEqual([
+      {
+        id: '0xregistry_7',
+        market: 'BTC-PERP',
+        protects: 'long',
+        trigger: 76_000n * USD,
+        quantity: 260_000n,
+      },
+      {
+        id: '0xregistry_8',
+        market: 'BTC-PERP',
+        protects: 'short',
+        trigger: 79_000n * USD,
+        quantity: 260_000n,
+      },
+    ]);
+    expect(TRIGGER_AT_OR_ABOVE).toBe(0);
+    expect(TRIGGER_AT_OR_BELOW).toBe(1);
+  });
+
+  it('matches the pool address whatever its case, and takes bigint fields as they are', () => {
+    const mixed: StopRow = { ...longStop, quantity: 0n, triggerPrice: 5n, market: { poolAddress: POOL } };
+    expect(toVenueStops([mixed], pools)).toEqual([
+      // quantity 0 is the venue's "whole position at the trigger"
+      { id: '0xregistry_7', market: 'BTC-PERP', protects: 'long', trigger: 5n, quantity: 0n },
+    ]);
+    expect(toVenueStops([{ ...longStop, market: { poolAddress: POOL.toLowerCase() } }], pools)).toHaveLength(
+      1,
+    );
+  });
+
+  it('leaves out take-profits: the same sides with the other trigger direction', () => {
+    const longTakeProfit: StopRow = { ...longStop, triggerOperator: TRIGGER_AT_OR_ABOVE };
+    const shortTakeProfit: StopRow = { ...shortStop, triggerOperator: TRIGGER_AT_OR_BELOW };
+    expect(toVenueStops([longTakeProfit, shortTakeProfit], pools)).toEqual([]);
+  });
+
+  it('leaves out stop-entries, rows whose intent the SDK does not know, and unknown trigger codes', () => {
+    expect(toVenueStops([{ ...longStop, intent: 'opening' }], pools)).toEqual([]);
+    expect(toVenueStops([{ ...longStop, intent: null }], pools)).toEqual([]);
+    expect(toVenueStops([{ ...longStop, triggerOperator: 2 }], pools)).toEqual([]);
+    expect(toVenueStops([{ ...shortStop, triggerOperator: 2 }], pools)).toEqual([]);
+  });
+
+  it('leaves out rows the venue no longer holds and pools outside the policy markets', () => {
+    for (const status of ['TRIGGERED', 'TRIGGER_FAILED', 'CANCELLED', 'pending', '']) {
+      expect(toVenueStops([{ ...longStop, status }], pools)).toEqual([]);
+    }
+    const other: StopRow = {
+      ...longStop,
+      market: { poolAddress: '0x00000000000000000000000000000000000000ff' },
+    };
+    expect(toVenueStops([other], pools)).toEqual([]);
+    expect(toVenueStops([longStop], new Map())).toEqual([]);
+    expect(toVenueStops([], pools)).toEqual([]);
+  });
+});
+
+describe('liquidation rows', () => {
+  // the shape client.listLiquidations serves (SDK LiquidationEvent); extra fields are ignored
+  const sdkRow = {
+    id: `0x${'12'.repeat(32)}_3`,
+    chainId: 50383,
+    account: '0x3C9650bb62e913c33F662D6De2F4C0C5C617a898',
+    pool: '0x4181DD08E73BBCDD1BA3E615A18F6ABD941B94C0',
+    kind: 'PositionLiquidated',
+    size: '-14000',
+    price: '77000000000000000000000',
+    counterparty: null,
+    penalty: null,
+    badDebt: null,
+    stageReached: null,
+    timestamp: '1793000000',
+    blockNumber: '39006738',
+    txHash: `0x${'12'.repeat(32)}`,
+  };
+
+  it('lowercases addresses and reads the timestamp as seconds', () => {
+    const adl = {
+      ...sdkRow,
+      kind: 'AutoDeleveraged',
+      counterparty: '0x00000000000000000000000000000000005E1A7E',
+    };
+    expect(toVenueLiquidations([sdkRow, adl, { ...sdkRow, kind: 'AccountLiquidated', pool: null }])).toEqual([
+      {
+        kind: 'PositionLiquidated',
+        account: '0x3c9650bb62e913c33f662d6de2f4c0c5c617a898',
+        pool: '0x4181dd08e73bbcdd1ba3e615a18f6abd941b94c0',
+        counterparty: null,
+        size: '-14000',
+        timestamp: NOW,
+        txHash: sdkRow.txHash,
+      },
+      expect.objectContaining({
+        kind: 'AutoDeleveraged',
+        counterparty: '0x00000000000000000000000000000000005e1a7e',
+      }),
+      expect.objectContaining({ kind: 'AccountLiquidated', pool: null }),
+    ]);
+  });
+
+  it('leaves out a row whose timestamp is not whole seconds', () => {
+    expect(
+      toVenueLiquidations([
+        { ...sdkRow, timestamp: '' },
+        { ...sdkRow, timestamp: '1.5' },
+      ]),
+    ).toEqual([]);
+  });
+
+  it('the sim venue records the row its liquidate() leaves, newest first', async () => {
+    const sim = new SimVenue(simMarkets(NOW), { collateral: 10n ** 21n, now: () => NOW });
+    sim.setPosition('BTC-PERP', 13_000n);
+    sim.setPosition('ETH-PERP', -(4n * 10n ** 15n));
+    const liq = sim.liquidate('BTC-PERP', 'PositionTakenOver', { at: NOW - 5 });
+    const adl = sim.liquidate('ETH-PERP', 'AutoDeleveraged');
+    const me = sim.account.toLowerCase();
+    expect(liq).toMatchObject({ kind: 'PositionTakenOver', account: me, size: '-13000', timestamp: NOW - 5 });
+    expect(liq.counterparty).not.toBe(me);
+    expect(adl).toMatchObject({
+      kind: 'AutoDeleveraged',
+      counterparty: me,
+      size: (4n * 10n ** 15n).toString(),
+    });
+    expect(adl.account).not.toBe(me);
+    expect(sim.liquidate('SOL-PERP', 'AccountLiquidated')).toMatchObject({ pool: null, size: '0' });
+    expect(sim.liquidate('BTC-PERP', 'AutoDeleveraged', { role: 'liquidated' })).toMatchObject({
+      account: me,
+      counterparty: expect.any(String) as unknown,
+    });
+    expect(sim.liquidate('BTC-PERP', 'PositionLiquidated').counterparty).toBeNull();
+    expect((await sim.snapshot(['BTC-PERP', 'ETH-PERP'])).account.positions).toEqual({});
+    const rows = await sim.liquidations();
+    expect(rows.map((r) => r.kind)).toEqual([
+      'PositionLiquidated',
+      'AutoDeleveraged',
+      'AccountLiquidated',
+      'AutoDeleveraged',
+      'PositionTakenOver',
+    ]);
+    expect(new Set(rows.map((r) => r.txHash)).size).toBe(5);
+  });
+});
 
 describe('map', () => {
   it('names and order codes', () => {
@@ -112,6 +286,24 @@ describe('network', () => {
     }).not.toThrow();
     expect(chainOf(TOKYO_TESTNET).id).toBe(50383);
     expect(txUrl(TOKYO_TESTNET, '0xab')).toBe('https://explorer.testnet.somnia.network/tokyo/tx/0xab');
+  });
+
+  it('refuses Somnia mainnet ids 5031 and 50321 by name, and still allows Tokyo testnet 50383', () => {
+    expect(REFUSED_CHAIN_IDS.has(5031)).toBe(true);
+    expect(REFUSED_CHAIN_IDS.has(50321)).toBe(true);
+    expect(REFUSED_CHAIN_IDS.has(50383)).toBe(false);
+    expect(() => {
+      assertTestnetChainId(5031, TOKYO_TESTNET);
+    }).toThrow(/chain 5031 \(Somnia mainnet, Global L1\), a refused mainnet chain id/);
+    expect(() => {
+      assertTestnetChainId(50321, TOKYO_TESTNET);
+    }).toThrow(/chain 50321 \(Somnia Tokyo mainnet\), a refused mainnet chain id/);
+    expect(() => {
+      assertTestnetChainId(50321, TOKYO_TESTNET);
+    }).toThrow(/runs on Tokyo testnet 50383 only/);
+    expect(() => {
+      assertTestnetChainId(50383, TOKYO_TESTNET);
+    }).not.toThrow();
   });
 });
 

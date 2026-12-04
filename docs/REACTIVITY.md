@@ -10,7 +10,7 @@ view calls that the node ran against the same block state.
 | Subscription | Filter | Same-block `eth_calls` | Reaction |
 | --- | --- | --- | --- |
 | Kill-switch stop (`src/reactivity/watch.ts`) | ClawGuardReceipts `0xeda7…29b3`, topic0 ∈ {`Anchored`, `Stopped`, `Rearmed`}, topic1 = receipt signer | `isStopped(signer)` (context `topic2`, so the node appends the log's signer) | the stop flag turns on → trip the local kill switch: cancel every resting order, reduce every position; the flag turns off → log the re-arm |
-| Positions (`src/reactivity/positions.ts`) | dreamDEX MarginBank `0x4787…1394`, topic0 = `PositionUpdated`, topic1 = traded account | none (the log carries `newSize`, `avgEntryPrice`, `realizedPnl`) | re-check the new position against the policy: `UNKNOWN_MARKET`, `WHILE_STOPPED`, `POSITION_CAP` → `Blocked by your rule: …` and trip the kill switch |
+| Positions (`src/reactivity/positions.ts`) | dreamDEX MarginBank `0x4787…1394`, topic0 = `PositionUpdated`, topic1 = traded account | none (the log carries `newSize`, `avgEntryPrice`, `realizedPnl`) | re-check the new position against the policy: `UNKNOWN_MARKET`, `WHILE_STOPPED`, `POSITION_CAP` → `Blocked by your rule: …` and trip the kill switch. A position that went flat (size 0) is also checked for who closed it: our own fill in the verified `runs/*.jsonl` journals, or the venue's liquidation rows (`listLiquidations`). The result is one `[close]` line, and with `--react` an `external_close` receipt with a `closeReason` (`liquidation`, `backstop_takeover`, `adl` or `external_flat`). See DECISIONS.md #24 |
 
 The position watch catches what a pre-trade gate alone cannot see:
 

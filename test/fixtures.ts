@@ -1,5 +1,7 @@
 import { EMPTY_MEMORY, parsePolicy, DEMO_POLICY, type GateInput } from '../src/gate/index.js';
+import { utcDay } from '../src/gate/index.js';
 import type { AccountState, MarketSpec, OrderIntent, VenueSizing } from '../src/gate/index.js';
+import type { OpeningLedger } from '../src/guard/state.js';
 
 export const NOW = 1_793_000_000; // 2026-10-26T..Z, fixed
 export const policy = parsePolicy(DEMO_POLICY);
@@ -50,5 +52,16 @@ export function input(over: Partial<GateInput> = {}): GateInput {
     sizing,
     now: NOW,
     ...over,
+  };
+}
+
+/** A host ledger with no stop and nothing counted, for runs that are not about the host guard. */
+export function openLedger(): OpeningLedger {
+  return {
+    view: (now) => Promise.resolve({ day: utcDay(now), used: 0n, stopped: false }),
+    reserve: () => Promise.resolve({ ok: true, used: 0n }),
+    release: () => Promise.resolve(),
+    trip: () => Promise.resolve(),
+    pause: () => Promise.resolve({ state: 'off' }),
   };
 }

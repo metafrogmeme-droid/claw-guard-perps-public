@@ -8,6 +8,7 @@ import type { LocalAccount } from 'viem';
 import type { Policy } from '../gate/policy.js';
 import { policyHash } from '../gate/policy.js';
 import { Engine, type Approver } from '../engine/engine.js';
+import type { OpeningLedger } from '../guard/state.js';
 import { misbehavingScript } from '../engine/misbehave.js';
 import { bandMaker, quotePrice, quoteQuantity, type BandMakerConfig } from '../engine/strategy.js';
 import { Journal } from '../receipts/journal.js';
@@ -25,6 +26,7 @@ export interface DemoOptions {
   readonly wait: (sec: number) => Promise<void>;
   readonly log: (line: string) => void;
   readonly approve?: Approver;
+  readonly ledger?: OpeningLedger;
   /** Present for --sim: lets the demo move marks and crash the price. */
   readonly sim?: SimVenue;
   readonly cycles: number;
@@ -48,7 +50,9 @@ export async function runDemo(o: DemoOptions): Promise<DemoResult> {
     policy: o.policy,
     journal,
     now: o.now,
+    command: 'demo',
     ...(o.approve === undefined ? {} : { approve: o.approve }),
+    ...(o.ledger === undefined ? {} : { ledger: o.ledger }),
   });
   o.log(`venue ${o.venue.mode}, account ${o.venue.account}, sender ${o.venue.sender}`);
 

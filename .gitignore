@@ -7,6 +7,9 @@ coverage/
 !.env.example
 *.key
 keystore*.json
+# Solana keypair files (the delegate key lives outside the repo; this is a second line of defence)
+*keypair*.json
+id.json
 # Foundry
 contracts/out/
 contracts/cache/

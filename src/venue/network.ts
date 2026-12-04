@@ -42,8 +42,17 @@ export const RECEIPT_WAIT_MS = 60_000;
 /** ClawGuardReceipts on Tokyo testnet (deployed by this repo, see docs/PROOF.md). Override with RECEIPTS_ADDRESS. */
 export const TOKYO_RECEIPTS = '0xeda7071961c518ce154062cb6d8e94219f8c29b3' as const;
 
-/** Chain ids this tool refuses outright (Somnia mainnet). */
-export const REFUSED_CHAIN_IDS: ReadonlySet<number> = new Set([5031]);
+/**
+ * Mainnet chain ids this tool refuses outright, with a name for the error. Refused does not mean perps mainnet
+ * runs there: perps mainnet has not launched and its chain id is unconfirmed (docs/MAINNET_READINESS.md).
+ */
+const REFUSED_MAINNETS: ReadonlyMap<number, string> = new Map([
+  [5031, 'Somnia mainnet, Global L1'],
+  [50321, 'Somnia Tokyo mainnet'],
+]);
+
+/** Chain ids this tool refuses outright (the Somnia mainnets above). */
+export const REFUSED_CHAIN_IDS: ReadonlySet<number> = new Set(REFUSED_MAINNETS.keys());
 
 export function resolveNetwork(env: Readonly<Record<string, string | undefined>>): NetworkConfig {
   const name = env['NETWORK'] ?? 'tokyo-testnet';
@@ -71,8 +80,13 @@ export function resolveNetwork(env: Readonly<Record<string, string | undefined>>
 }
 
 export function assertTestnetChainId(actual: number, net: NetworkConfig): void {
-  if (REFUSED_CHAIN_IDS.has(actual))
-    throw new Error(`RPC is on chain ${String(actual)} (mainnet). Refusing to run.`);
+  const refused = REFUSED_MAINNETS.get(actual);
+  if (refused !== undefined) {
+    throw new Error(
+      `RPC is on chain ${String(actual)} (${refused}), a refused mainnet chain id. ` +
+        `This tool runs on Tokyo testnet ${String(net.chainId)} only. Refusing to run.`,
+    );
+  }
   if (actual !== net.chainId) {
     throw new Error(
       `RPC is on chain ${String(actual)}, expected Tokyo testnet ${String(net.chainId)}. Refusing to run.`,

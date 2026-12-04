@@ -325,6 +325,32 @@ describe('trace', () => {
     expect(html).toContain('<code>0x123456…1234</code>');
     expect(html).toContain('-0.000000000000000005');
   });
+  it('shows an external close with its reason and the venue evidence', async () => {
+    const { journal } = await setup();
+    const tx = `0x${'cd'.repeat(32)}`;
+    await journal.append(
+      'execution',
+      {
+        action: 'external_close',
+        closeReason: 'adl',
+        market: 'BTC-PERP',
+        label: 'auto-deleveraged by the venue (ADL)',
+        evidence: { kinds: ['AutoDeleveraged'], venueTxHash: tx },
+      },
+      NOW,
+    );
+    await journal.append(
+      'execution',
+      { action: 'external_close', closeReason: 'external_flat', market: 'ETH-PERP', evidence: 'odd' },
+      NOW,
+    );
+    const html = renderTrace(journal.receipts, await verifyChain(journal.receipts), { title: 'x' });
+    expect(html).toContain('class="external-close"');
+    expect(html).toContain('external close: BTC-PERP');
+    expect(html).toContain('<b>adl</b> auto-deleveraged by the venue (ADL)<br><code>AutoDeleveraged</code>');
+    expect(html).toContain(`venue tx <code>${tx}</code>`);
+    expect(html).toContain('<b>external_flat</b>');
+  });
 });
 
 describe('env', () => {

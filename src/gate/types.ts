@@ -25,6 +25,11 @@ export interface OrderIntent {
    * order is blocked as a scale mistake before any other math runs.
    */
   readonly assumedBaseDecimals?: number;
+  /**
+   * Resting-order expiry, nanoseconds, as the pool's placeOrder argument. Omitted means the venue's
+   * far-future expiry. The matcher can skip the order after this time; the order stays until it is cancelled.
+   */
+  readonly expireTimestampNs?: bigint;
 }
 
 /** Market facts read from the venue (dreamDEX market row + pool parameters). */
@@ -48,6 +53,22 @@ export interface VenueSizing {
   readonly limitedBy?: string;
 }
 
+/**
+ * What a venue with liquidation risk reports about the account's margin. Raw USD, 18 dp, like equity.
+ * Optional on AccountState: a venue that does not report it leaves it out, and a policy with health limits then
+ * treats health as unknown (openings blocked).
+ */
+export interface HealthFacts {
+  /** Total collateral the venue counts, unrealized PnL included. */
+  readonly collateral: bigint;
+  /** Maintenance margin requirement right now, for everything the account holds. */
+  readonly maintenance: bigint;
+  /** Maintenance margin ratio per market, in bps of position notional. A market that is missing is unknown. */
+  readonly maintenanceBps: Readonly<Record<string, number>>;
+  /** The venue says the account is being liquidated or is bankrupt. */
+  readonly flagged: boolean;
+}
+
 /** Account facts the gate needs. Positions are signed base quantities (long > 0, short < 0). */
 export interface AccountState {
   /** Account equity in raw USDso (18 dp). */
@@ -58,6 +79,13 @@ export interface AccountState {
   readonly grossNotional: bigint;
   /** Number of resting orders across all markets. */
   readonly openOrders: number;
+  /** Margin facts for the liquidation guard, when the venue reports them. */
+  readonly health?: HealthFacts;
+  /**
+   * The venue says the account is being liquidated or is bankrupt. The same meaning as `health.flagged`, for a
+   * venue that can tell even when it reports no health. Left out when the venue flags nothing.
+   */
+  readonly flagged?: boolean;
 }
 
 /** Gate-local memory: what this gate has already let through, so caps hold across calls. */

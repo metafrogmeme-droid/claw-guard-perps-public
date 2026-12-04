@@ -5,8 +5,8 @@ stricter: they decide which quotes are worth asking for, when a trade ends, and 
 They never change the guard policy (`SESSION_POLICY`), the on-chain limits or the contracts; every intent still
 goes through `evaluate()` and the kill switch exactly as before.
 
-The runtime rules (1, RPC health gate, and 4, flatten budget) live on the `main` stack in
-`docs/SESSION_RULES.md`. All four share one file, passed with `session --rules <file.json>`; each loader reads its
+The runtime rules (1, RPC health gate, 4, flatten budget, and 5, venue stop reconcile) live on the `main` stack in
+`docs/SESSION_RULES.md`. All five share one file, passed with `session --rules <file.json>`; each loader reads its
 own sections and refuses unknown top-level keys. Example with the defaults: [`strategy-rules.example.json`](strategy-rules.example.json).
 With no `--rules` file the defaults below apply.
 

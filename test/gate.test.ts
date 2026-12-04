@@ -188,6 +188,59 @@ describe('gate: reducing orders', () => {
   });
 });
 
+describe('gate: failure loop and reduce-only closes', () => {
+  const long = { ...account, positions: { 'BTC-PERP': 26_000n }, grossNotional: 20n * 10n ** 18n };
+  const short = { ...account, positions: { 'BTC-PERP': -26_000n }, grossNotional: 20n * 10n ** 18n };
+  // three venue failures in a row: the limit of the policy
+  const failing = { ...EMPTY_MEMORY, day: '2026-10-26', consecutiveFailures: 3 };
+  const close = { ...intent, side: 'short' as const, reduceOnly: true, orderType: 'ioc' as const };
+
+  it('lets a flagged, verified reduce through at the failure limit', () => {
+    const part = evaluate(input({ intent: close, account: long, memory: failing }));
+    expect(part).toMatchObject({ verdict: 'allowed', codes: [], notional: 0n });
+    const whole = evaluate(
+      input({ intent: { ...close, quantity: 26_000n }, account: long, memory: failing }),
+    );
+    expect(whole).toMatchObject({ verdict: 'allowed', codes: [] });
+    const buyBack = evaluate(
+      input({ intent: { ...close, side: 'long', quantity: 26_000n }, account: short, memory: failing }),
+    );
+    expect(buyBack).toMatchObject({ verdict: 'allowed', codes: [] });
+    // far past the limit as well: the count does not turn the close off again
+    expect(codes({ intent: close, account: long, memory: { ...failing, consecutiveFailures: 40 } })).toEqual(
+      [],
+    );
+  });
+
+  it('keeps every other order blocked at the failure limit', () => {
+    // an opening on a flat account
+    expect(codes({ memory: failing })).toEqual(['FAILURE_LOOP']);
+    // adding to the position
+    expect(codes({ account: long, memory: failing })).toEqual(['FAILURE_LOOP']);
+    // it would reduce, but the reduce flag is not set
+    expect(codes({ intent: { ...close, reduceOnly: false }, account: long, memory: failing })).toEqual([
+      'FAILURE_LOOP',
+    ]);
+    // flagged, but larger than the open position: it would go through zero
+    expect(codes({ intent: { ...close, quantity: 27_000n }, account: long, memory: failing })).toEqual([
+      'FAILURE_LOOP',
+      'NOT_REDUCING',
+    ]);
+    // flagged, on the side that adds
+    expect(codes({ intent: { ...intent, reduceOnly: true }, account: long, memory: failing })).toEqual([
+      'FAILURE_LOOP',
+      'NOT_REDUCING',
+    ]);
+    // flagged, with no position to reduce
+    expect(codes({ intent: close, memory: failing })).toContain('FAILURE_LOOP');
+    expect(codes({ intent: close, memory: failing })).toContain('NOT_REDUCING');
+  });
+
+  it('does not fire below the limit', () => {
+    expect(codes({ memory: { ...failing, consecutiveFailures: 2 } })).toEqual([]);
+  });
+});
+
 describe('gate memory', () => {
   it('records allowed notional, rate and seen markets; resets the day', () => {
     const d = evaluate(input());

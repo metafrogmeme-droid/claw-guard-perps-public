@@ -57,6 +57,23 @@ export function renderSessionReport(summaryIn: unknown, meta: ReportMeta): strin
   const errors = arr(co['errors']).map((e) => str(e));
   const watchdog =
     s['watchdogFired'] === true ? `fired (${str(s['watchdogReason'], 'deadline watchdog')})` : 'not fired';
+  // positions the venue (or someone else) closed: the result must not read as our own plain close
+  const external = arr(s['externalCloses']).map(rec);
+  const externalShort = external
+    .map((e) => `${str(e['market'], '?')} ${str(e['label'], str(e['reason'], 'closed outside our orders'))}`)
+    .join(', ');
+  const externalRows = external.map((e) => {
+    const ev = rec(e['evidence']);
+    const kinds = arr(ev['kinds']).map((k) => str(k));
+    const tx = str(ev['venueTxHash']);
+    const extra = [kinds.join('+'), tx === '' ? '' : `venue tx ${tx}`].filter((x) => x !== '').join(', ');
+    return `${str(e['market'], '?')}: ${str(e['reason'], 'external_flat')}${extra === '' ? '' : ` (${extra})`}`;
+  });
+  const result = flat
+    ? external.length === 0
+      ? 'done, flat'
+      : `done, flat after an external close: ${externalShort}`
+    : `done, NOT flat: run \`pnpm cli kill\`${external.length === 0 ? '' : `; external close: ${externalShort}`}`;
   const lines = [
     `# ${meta.name}`,
     '',
@@ -64,7 +81,7 @@ export function renderSessionReport(summaryIn: unknown, meta: ReportMeta): strin
     '',
     '| | |',
     '|---|---|',
-    `| Result | ${flat ? 'done, flat' : 'done, NOT flat: run `pnpm cli kill`'} |`,
+    `| Result | ${result} |`,
     `| Started | ${started > 0 ? cetTime(started) : 'n/a'} |`,
     `| Ended | ${ended > 0 ? cetTime(ended) : 'n/a'} |`,
     `| Stop reason | ${str(s['stopReason'], 'n/a')} |`,
@@ -76,6 +93,7 @@ export function renderSessionReport(summaryIn: unknown, meta: ReportMeta): strin
     `| Blocked codes | ${blocked === '' ? 'none' : blocked} |`,
     `| Equity start / end (USDso) | ${str(s['startEquityUsd'], 'n/a')} / ${str(s['endEquityUsd'], 'n/a')} |`,
     `| Session P&L (USDso) | ${str(s['pnlUsd'], 'n/a')} |`,
+    `| Equity change note | USDso mark-to-market difference. Fee and funding effects are not itemised; a charge denominated in USDso is not separated out of this difference. STT gas is another currency and is outside this USDso figure. |`,
     `| Receipts | ${String(num(check['count']))} (chain check ${check['ok'] === true ? 'ok' : 'NOT ok'}) |`,
     `| Anchored batches | ${String(arr(s['anchors']).length)} |`,
     `| RPC pauses / outage | ${String(num(rpc['pauses']))} / ${String(num(rpc['outageSec']))} s |`,
@@ -83,6 +101,7 @@ export function renderSessionReport(summaryIn: unknown, meta: ReportMeta): strin
     `| Profit rules | no edge ${String(num(profit['noEdge']))}, dropped not maker ${String(num(profit['droppedNotMaker']))}, loss stop ${profit['lossStop'] === true ? 'hit' : 'not hit'} |`,
     `| Loss cooldown | trades ${String(num(cool['trades']))}, losses ${String(num(cool['losses']))}, cooldowns ${String(num(cool['cooldowns']))} |`,
   ];
+  if (externalRows.length > 0) lines.push(`| External closes | ${externalRows.join('; ')} |`);
   if (errors.length > 0) lines.push('', '## Close-out errors', '', ...errors.map((e) => `- ${e}`));
   return `${lines.join('\n')}\n`;
 }

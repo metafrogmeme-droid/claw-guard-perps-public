@@ -25,10 +25,20 @@ import {
 import { privateKeyToAccount, type PrivateKeyAccount } from 'viem/accounts';
 
 import type { OrderIntent, VenueSizing } from '../gate/types.js';
+import { LIQUIDATION_KINDS } from '../guard/external-close.js';
 import type { RestingOrder } from '../killswitch/killswitch.js';
 import { BENIGN_ERRORS, errorName, errorText } from './errors.js';
 import type { FundingFacts, VoucherFact } from './funding.js';
-import { displayName, isBidSide, orderTypeCode, farFutureNs, toVenueMarket, type MarketRow } from './map.js';
+import {
+  displayName,
+  isBidSide,
+  orderTypeCode,
+  farFutureNs,
+  toVenueLiquidations,
+  toVenueMarket,
+  toVenueStops,
+  type MarketRow,
+} from './map.js';
 import {
   RECEIPT_WAIT_MS,
   assertTestnetChainId,
@@ -42,10 +52,16 @@ import type {
   CancelResult,
   PlaceResult,
   Venue,
+  VenueLiquidation,
   VenueMarket,
   VenueMode,
   VenueSnapshot,
+  VenueStopOrder,
 } from './types.js';
+
+// Venue rows carry addresses as plain strings (src/venue/types.ts). dreamDEX rows are EVM addresses:
+// this narrows the type for viem and the SDK, with no runtime change.
+const hex = (address: string): `0x${string}` => address as `0x${string}`;
 
 export const LINKED_SELECTORS = {
   placeOrderFor: '0x80054449',
@@ -81,10 +97,16 @@ export class DreamdexVenue implements Venue {
   readonly mode: VenueMode;
   readonly account: `0x${string}`;
   readonly sender: `0x${string}`;
+  /** The chain id the RPC reported at connect, after assertTestnetChainId accepted it. */
+  readonly chainId: number;
   private rows = new Map<string, MarketRow>();
   private rowsAt = 0;
   /** Market rows (grid, decimals) change rarely; marks come from the pool snapshot, not the row. */
   private static readonly ROWS_TTL_SEC = 60;
+  /** Page size for the account's pending stop orders. One page must hold them all. */
+  private static readonly STOP_LIST_LIMIT = 200;
+  /** Newest rows first; a close is matched inside minutes, so one page is enough. */
+  private static readonly LIQUIDATION_LIST_LIMIT = 50;
 
   private wsIndex = 0;
 
@@ -94,22 +116,25 @@ export class DreamdexVenue implements Venue {
     private readonly pub: PublicClient,
     private readonly wallet: WalletClient,
     private readonly opts: DreamdexOptions,
+    chainId: number,
   ) {
     const linked = opts.owner !== undefined && opts.owner.toLowerCase() !== key.address.toLowerCase();
     this.mode = linked ? 'linked-bot-key' : 'own-account';
     this.account = linked ? opts.owner : key.address;
     this.sender = key.address;
+    this.chainId = chainId;
   }
 
   static async create(opts: DreamdexOptions): Promise<DreamdexVenue> {
     const chain = chainOf(opts.network);
     const transport = httpTransport(opts.network);
     const pub = createPublicClient({ chain, transport }) as PublicClient;
-    assertTestnetChainId(await pub.getChainId(), opts.network);
+    const chainId = await pub.getChainId();
+    assertTestnetChainId(chainId, opts.network);
     const key = privateKeyToAccount(opts.privateKey);
     const wallet = createWalletClient({ account: key, chain, transport });
     const sdk = DreamdexVenue.makeSdk(opts, opts.network.wsRpcUrl);
-    return new DreamdexVenue(sdk, key, pub, wallet, opts);
+    return new DreamdexVenue(sdk, key, pub, wallet, opts, chainId);
   }
 
   private static makeSdk(opts: DreamdexOptions, wsRpcUrl: string): Sdk {
@@ -181,7 +206,8 @@ export class DreamdexVenue implements Venue {
     }
     const list = Object.values(markets);
     const bank =
-      list[0]?.marginBank ?? (SOMNIA_HIDEKI_TESTNET_ADDRESSES as { marginBank?: `0x${string}` }).marginBank;
+      (list[0]?.marginBank as `0x${string}` | undefined) ??
+      (SOMNIA_HIDEKI_TESTNET_ADDRESSES as { marginBank?: `0x${string}` }).marginBank;
     let equity = 0n;
     if (bank !== undefined) {
       // MarginBank `equity` leaves out collateral locked by resting orders (initial margin), so a fresh quote
@@ -195,7 +221,11 @@ export class DreamdexVenue implements Venue {
     let gross = 0n;
     for (const m of list) {
       const p = await this.read('getPosition', () =>
-        this.sdk.client.getPerpPosition({ marginBank: m.marginBank, account: this.account, pool: m.pool }),
+        this.sdk.client.getPerpPosition({
+          marginBank: hex(m.marginBank),
+          account: this.account,
+          pool: hex(m.pool),
+        }),
       );
       if (p.size !== 0n) {
         positions[m.market] = p.size;
@@ -207,7 +237,7 @@ export class DreamdexVenue implements Venue {
     if (list.length > 0) {
       const open = await this.read('getOpenOrders', () =>
         this.sdk.client.getOpenOrdersOnchain(
-          list.map((m) => m.pool),
+          list.map((m) => hex(m.pool)),
           this.account,
         ),
       );
@@ -227,8 +257,8 @@ export class DreamdexVenue implements Venue {
 
   async sizing(market: VenueMarket, intent: OrderIntent): Promise<VenueSizing> {
     const s = await this.sdk.client.getMaxPerpOrderSize({
-      pool: market.pool,
-      marginBank: market.marginBank,
+      pool: hex(market.pool),
+      marginBank: hex(market.marginBank),
       account: this.account,
       isBid: isBidSide(intent.side),
       price: intent.price,
@@ -245,7 +275,7 @@ export class DreamdexVenue implements Venue {
   async linkStatus(market: VenueMarket): Promise<{ place: boolean; cancel: boolean }> {
     const ask = (selector: `0x${string}`) =>
       this.pub.readContract({
-        address: market.pool,
+        address: hex(market.pool),
         abi: OPERATOR_ABI,
         functionName: 'isOperatorAuthorized',
         args: [this.account, this.sender, selector],
@@ -263,11 +293,12 @@ export class DreamdexVenue implements Venue {
     try {
       if (this.mode === 'own-account') {
         const r = await this.sdk.trader.placePerpOrder({
-          pool: market.pool,
+          pool: hex(market.pool),
           isBid,
           price: intent.price,
           quantity: intent.quantity,
           orderType,
+          ...(intent.expireTimestampNs === undefined ? {} : { expireTimestampNs: intent.expireTimestampNs }),
         });
         const filled = r.fills.reduce((s, f) => s + f.quantityFilled, 0n);
         return {
@@ -278,7 +309,7 @@ export class DreamdexVenue implements Venue {
         };
       }
       const { request } = await this.pub.simulateContract({
-        address: market.pool,
+        address: hex(market.pool),
         abi: OPERATOR_ABI,
         functionName: 'placeOrderFor',
         args: [
@@ -287,7 +318,7 @@ export class DreamdexVenue implements Venue {
           0n,
           intent.price,
           intent.quantity,
-          farFutureNs(this.opts.now()),
+          intent.expireTimestampNs ?? farFutureNs(this.opts.now()),
           orderType,
           0,
           zeroAddress,
@@ -300,7 +331,7 @@ export class DreamdexVenue implements Venue {
       const receipt = await this.pub.waitForTransactionReceipt({ hash, timeout: RECEIPT_WAIT_MS });
       if (receipt.status !== 'success')
         return { ok: false, txHash: hash, filled: 0n, error: 'reverted on-chain' };
-      const d = decodePlaceOrder(receipt, market.pool);
+      const d = decodePlaceOrder(receipt, hex(market.pool));
       const filled = d.fills.reduce((s, f) => s + f.quantityFilled, 0n);
       return { ok: true, txHash: hash, filled, ...(d.orderId === undefined ? {} : { orderId: d.orderId }) };
     } catch (err) {
@@ -313,14 +344,67 @@ export class DreamdexVenue implements Venue {
         ...(name === undefined ? {} : { errorName: name }),
         ...(hash === undefined ? {} : { txHash: hash }),
         ...(name !== undefined && BENIGN_ERRORS.has(name) ? { benign: true } : {}),
+        // No named pool error: this is not a revert. It can be a failed or timed-out RPC call, or a receipt
+        // wait that threw after the broadcast, so the order may still land. The engine keeps it counted.
+        ...(name === undefined ? { uncertain: true } : {}),
       };
     }
   }
 
+  /**
+   * Stop-losses the venue holds for the account in the given markets. A read: it places and cancels nothing.
+   *
+   * The source is the venue's indexer (SDK `listPerpStopOrders`); the stop registry has no on-chain listing.
+   * So the answer can lag the chain, and it is only as complete as the indexer. A full page is refused: a cut
+   * list would make the stops beyond it look deleted. No RPC rotation on a failure, the indexer is not the RPC.
+   */
+  async stops(markets: readonly string[]): Promise<VenueStopOrder[]> {
+    await this.loadRows();
+    const byPool = new Map<string, string>();
+    for (const n of markets) {
+      const row = this.rows.get(n);
+      if (row !== undefined) byPool.set(row.poolAddress.toLowerCase(), n);
+    }
+    const limit = DreamdexVenue.STOP_LIST_LIMIT;
+    const rows = await readWithRetry(
+      () => this.sdk.client.listPerpStopOrders({ account: this.account, status: ['PENDING'], limit }),
+      'listPerpStopOrders',
+      this.opts.readRetry,
+    );
+    if (rows.length >= limit) {
+      throw new Error(
+        `venue stop list is full (${String(rows.length)} rows, limit ${String(limit)}); refusing a list that may be cut`,
+      );
+    }
+    return toVenueStops(rows, byPool);
+  }
+
+  /**
+   * Liquidation, backstop and ADL rows that name the account on either side (SDK `listLiquidations` with
+   * `party`), newest first, filtered server-side to the stages that can close a position. A read: it sends
+   * nothing. The source is the indexer, so a row can lag the chain by a few seconds; the close classifier
+   * retries before it says nobody it knows closed the position. No RPC rotation, the indexer is not the RPC.
+   */
+  async liquidations(): Promise<VenueLiquidation[]> {
+    const rows = await readWithRetry(
+      () =>
+        this.sdk.client.listLiquidations({
+          party: this.account,
+          kinds: LIQUIDATION_KINDS,
+          limit: DreamdexVenue.LIQUIDATION_LIST_LIMIT,
+        }),
+      'listLiquidations',
+      this.opts.readRetry,
+    );
+    return toVenueLiquidations(rows);
+  }
+
   /** Best bid and ask read from the pool itself at chain head (not the indexer). */
   async bookTop(market: VenueMarket): Promise<BookTop | undefined> {
-    const r = await this.sdk.client.getBookTopsOnchain([{ id: market.pool, poolAddress: market.pool }]);
-    const t = r.tops[market.pool.toLowerCase()];
+    const r = await this.sdk.client.getBookTopsOnchain([
+      { id: hex(market.pool), poolAddress: hex(market.pool) },
+    ]);
+    const t = r.tops[hex(market.pool).toLowerCase()];
     if (t === undefined) return undefined;
     return {
       ...(t.bestBid === null ? {} : { bestBid: BigInt(t.bestBid) }),
@@ -331,11 +415,11 @@ export class DreamdexVenue implements Venue {
   async cancel(market: VenueMarket, order: RestingOrder): Promise<CancelResult> {
     try {
       if (this.mode === 'own-account') {
-        const r = await this.sdk.trader.cancelOrder({ pool: market.pool, orderId: order.orderId });
+        const r = await this.sdk.trader.cancelOrder({ pool: hex(market.pool), orderId: order.orderId });
         return { ok: true, txHash: r.hash };
       }
       const { request } = await this.pub.simulateContract({
-        address: market.pool,
+        address: hex(market.pool),
         abi: OPERATOR_ABI,
         functionName: 'cancelOrderFor',
         args: [this.account, order.orderId],

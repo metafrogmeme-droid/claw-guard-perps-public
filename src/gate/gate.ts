@@ -62,7 +62,11 @@ export function evaluate(input: GateInput): Decision {
   // 1. Global stops. A reducing order still passes the kill switch: it is how the account gets flat.
   if (memory.killSwitch && !reducing)
     fire('KILL_SWITCH_ACTIVE', 'kill switch is on; only reducing orders pass');
-  if (memory.consecutiveFailures >= policy.maxConsecutiveFailures) {
+  // A verified reduce that also carries the reduce flag still passes the failure loop: after venue failures
+  // the close is how the account gets flat. The position comes from the account read of this same submit, and
+  // isReducing means the order moves it toward zero and never past it. Everything else stays blocked.
+  const verifiedClose = reducing && intent.reduceOnly;
+  if (memory.consecutiveFailures >= policy.maxConsecutiveFailures && !verifiedClose) {
     fire(
       'FAILURE_LOOP',
       `${memory.consecutiveFailures} venue failures in a row (limit ${policy.maxConsecutiveFailures})`,
