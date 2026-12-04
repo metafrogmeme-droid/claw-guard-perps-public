@@ -82,7 +82,7 @@ published npm SDK's IDL (`velocity` v2.169.0) and from reading devnet.
   accounts to their on-chain names, grid and plausible values. Those market and oracle bytes are the fixture
   in `test/fixtures/solana/devnet-accounts.ts`. `doctor --venue velocity-devnet` was run read-only against
   devnet and answered.
-- **Not verified** (it needs a signed transaction, which needs Patrick's own yes):
+- **Not verified** (it needs a signed transaction, which needs owner approval):
   - that the program accepts the order transaction this adapter builds, in particular the list of read-only
     accounts after state, user and authority (oracles, then spot markets, then perp markets). On a live run
     the node now answers this before anything is signed (see "Pre-send simulation");
@@ -346,7 +346,7 @@ run the transaction, and its answer is printed on a `[simulation]` line. An orde
 that would fail, or could not be simulated, is not offered for signature. A cancel or a reduce-only order is
 still offered, and the prompt then starts with `Needs your OK:` and the code. It uses the host guard files
 like a live dreamDEX run. This command has been built and unit-tested but **never run**: that needs
-Patrick's own yes.
+owner approval.
 
 Every other command (`session`, `fill`, `rest`, `kill`, `oneshot`, `probes`, `watch`) refuses a Solana
 `--venue` in v1, and so does `--vault`.
@@ -389,52 +389,32 @@ the process environment only.
 
 ## Built during the hackathon (2-8 Dec 2026)
 
-The plan was written on 1 Dec 2026, with read-only research and no code. Everything in this feature was
-written and committed from 2 Dec 2026 00:21 UTC on. Commit dates are as git recorded them; none was altered.
+The plan was written on 1 Dec 2026, with read-only research and no code. The Solana feature was written
+from 2 Dec 2026 onward and is in this repository as of the public snapshot of 4 Dec 2026.
 
-On main the feature is one squash commit, `450c89c` (PR #65, merged 2 Dec 2026). The table below is the
-history of the branch it was squashed from: `f4d804a..035f588` on `feat/solana-liquidation-guard`
-(`f4d804a` was main then and is not part of it), plus `1940b71`, the commit that updated this table. Those
-commits are on that branch, not on main.
+### First landing (2 Dec 2026)
 
-| Commit    | What                                                                                   |
-| --------- | -------------------------------------------------------------------------------------- |
-| `33490df` | failing tests for the liquidation guard, the keeper and the Solana adapter             |
-| `2b57590` | liquidation guard and keeper                                                           |
-| `8987ffd` | Solana core: transaction guard, decoder, genesis check, RPC client, sender, reader     |
-| `c7bf2b4` | Velocity devnet venue, Solana sim, venue addresses widened to string                   |
-| `a72dccd` | CLI: `--venue velocity-devnet` and `solana-sim`, hidden while the flag is off          |
-| `5711e91` | gitleaks rules for Solana keypairs, `.gitignore`, `.env.example`                       |
-| `34031f1` | lockfile: cross-spawn 7.0.6 to 7.1.2 (a critical advisory in a dev dependency; not part of the feature) |
-| `10dd703` | docs: this document, threat model rows, decisions 26-28                                 |
-| `035f588` | `pnpm.overrides`: ws 8.23.1 (a high advisory published on 1 Dec; not part of the feature, and it touches the WebSocket library under the dreamDEX path) |
+- failing tests, then the liquidation guard and the keeper
+- Solana core: transaction guard, decoder, genesis check, RPC client, sender, reader
+- Velocity devnet venue, Solana sim, venue addresses widened to string
+- CLI: `--venue velocity-devnet` and `solana-sim`, hidden while the flag is off
+- gitleaks rules for Solana keypairs, `.gitignore`, `.env.example`
+- this document, threat model rows, decisions 26-28
+- two dependency pins that are not part of the feature: `cross-spawn` 7.0.6 to 7.1.2 (a critical advisory
+  in a dev dependency), and `pnpm.overrides` for `ws` 8.23.1 (a high advisory published on 1 Dec; it
+  also touches the WebSocket library under the dreamDEX path)
 
 ### Follow-up (3 Dec 2026)
 
-An audit of `450c89c` against the brief found two defects in the live Velocity path and four tests that
-passed for a weaker reason than their name said. On main the follow-up is one squash commit, `888a8a7`
-(PR #66, merged 3 Dec 2026). The table is the history of the branch it was squashed from: `450c89c..f9308c7`
-on `humanoid-traders/tender-rubin-5dz0kv`. Those commits are on that branch, not on main.
+An audit of that first landing against the brief found two defects in the live Velocity path and four
+tests that passed for a weaker reason than their name said. A failed send is a journaled result, and a
+signature that exists is never dropped. The venue's liquidation flag reaches the keeper and the gate
+even when health is unknown.
 
-| Commit    | What                                                                                              |
-| --------- | ------------------------------------------------------------------------------------------------- |
-| `97a28f7` | failing tests for a failed send and for the liquidation flag without health; stronger tests for the refused instructions, the off-chain path, the CLI with the flag off, and "the keeper never opens" |
-| `95f103c` | a failed send is a result, and a signature that exists is never dropped (sender, adapter)         |
-| `d80658c` | the venue's liquidation flag reaches the keeper and the gate also when health is unknown          |
-| `f9308c7` | docs: a failed send in the journal, the flag without health, where the keeper runs, this section  |
+### Pre-send simulation (3-4 Dec 2026)
 
-### Pre-send simulation (3 Dec 2026)
-
-Built on the same branch after PR #66 was merged. `a3cc3b7` merges main (`888a8a7`) into the branch and
-changes no file. Commit range: `a3cc3b7..3385d91`, plus the commit that updates this document for the exit
-rule. PR #66 was closed by its merge before these were written, so they are on the branch and not on main.
-They are put to main as one draft pull request of their own. If that is squash-merged, main gets one more
-commit and these stay on the branch.
-
-| Commit    | What                                                                                              |
-| --------- | ------------------------------------------------------------------------------------------------- |
-| `50e388c` | failing tests for the pre-send simulation: the check, the RPC read, the order of the sender's steps, the adapter and engine results, the live wiring |
-| `a92027e` | the simulation read, the check and its two codes, the sender step before the owner is asked, the adapter mapping, the live wiring |
-| `85fdb62` | docs: the pre-send simulation here and in the threat model, decisions 30 and 31                   |
-| `f772053` | failing tests for the exit rule: a cancel or a reduce-only order is not held back by the simulation and its result carries the note; an order that can open or add, and a change to a resting order, stay blocked |
-| `3385d91` | the exit rule: three verdicts for the check, the exit read from the expectation the guard checked, the note in the result, the receipt, the trace and the prompt |
+The node is asked to run the exact message bytes before the owner is asked to approve a signature.
+An order that can open or add, and a change to a resting order, are blocked when the simulation fails
+or cannot be run. A cancel or a reduce-only order is not held back: it is offered with `Needs your OK:`
+and the simulation code, and is signed only after owner approval. The simulation result is recorded
+on the result, the receipt, the trace and the prompt.
