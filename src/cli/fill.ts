@@ -9,6 +9,7 @@ import type { LocalAccount } from 'viem';
 
 import type { Approver } from '../engine/engine.js';
 import { Engine } from '../engine/engine.js';
+import type { OpeningLedger } from '../guard/state.js';
 import { quoteQuantity } from '../engine/strategy.js';
 import type { Policy } from '../gate/policy.js';
 import { policyHash } from '../gate/policy.js';
@@ -17,6 +18,7 @@ import { floorToGrid } from '../gate/units.js';
 import { Journal } from '../receipts/journal.js';
 import { verifyChain, type VerifyResult } from '../receipts/receipt.js';
 import type { BookTop, Venue, VenueMarket } from '../venue/types.js';
+import type { VaultGuard } from '../vault/guard.js';
 
 export interface FillOptions {
   readonly venue: Venue;
@@ -26,11 +28,14 @@ export interface FillOptions {
   readonly now: () => number;
   readonly log: (line: string) => void;
   readonly approve: Approver;
+  readonly ledger?: OpeningLedger;
   readonly market: string;
   /** Target notional, raw USDso; rounded up to the lot and never below the venue minimum. */
   readonly notional: bigint;
   /** How far past the best price the IOC limit may go, bps. Keeps the taker price tight. */
   readonly slippageBps?: number;
+  /** Vault account target (docs/VAULT_ACCOUNT.md). Omitted: the venue's own account, as before. */
+  readonly vault?: VaultGuard;
 }
 
 export interface FillStep {
@@ -39,7 +44,7 @@ export interface FillStep {
   readonly ownerOk?: boolean;
   readonly sent: boolean;
   readonly ok?: boolean;
-  readonly txHash?: `0x${string}`;
+  readonly txHash?: string;
   readonly filled: bigint;
   readonly error?: string;
 }
@@ -94,7 +99,16 @@ function step(r: Awaited<ReturnType<Engine['submit']>>): FillStep {
 
 export async function runFill(o: FillOptions): Promise<FillResult> {
   const journal = await Journal.open(o.journalPath, o.signer, policyHash(o.policy));
-  const engine = new Engine({ venue: o.venue, policy: o.policy, journal, now: o.now, approve: o.approve });
+  const engine = new Engine({
+    venue: o.venue,
+    policy: o.policy,
+    journal,
+    now: o.now,
+    approve: o.approve,
+    command: 'fill',
+    ...(o.ledger === undefined ? {} : { ledger: o.ledger }),
+    ...(o.vault === undefined ? {} : { vault: o.vault }),
+  });
   const slip = o.slippageBps ?? 10;
   o.log(`venue ${o.venue.mode}, account ${o.venue.account}, sender ${o.venue.sender}`);
 

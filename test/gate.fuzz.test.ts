@@ -166,7 +166,10 @@ describe('gate invariants (fuzz)', () => {
         expect(onGrid(intent.price, market.tickSize)).toBe(true);
         expect(onGrid(intent.quantity, market.lotSize)).toBe(true);
         expect(intent.quantity >= market.minQuantity).toBe(true);
-        expect(memory.consecutiveFailures < policy.maxConsecutiveFailures).toBe(true);
+        // at the failure limit only a flagged, verified reduce passes
+        expect(
+          memory.consecutiveFailures < policy.maxConsecutiveFailures || (reducing && intent.reduceOnly),
+        ).toBe(true);
         expect(
           intent.assumedBaseDecimals === undefined || intent.assumedBaseDecimals === market.baseDecimals,
         ).toBe(true);

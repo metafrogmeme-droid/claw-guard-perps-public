@@ -3,11 +3,13 @@
 import type { LocalAccount } from 'viem';
 
 import { Engine } from '../engine/engine.js';
+import type { OpeningLedger } from '../guard/state.js';
 import { quoteQuantity } from '../engine/strategy.js';
 import { policyHash, type Policy } from '../gate/policy.js';
 import { floorToGrid } from '../gate/units.js';
 import { Journal } from '../receipts/journal.js';
 import type { Venue } from '../venue/types.js';
+import type { VaultGuard } from '../vault/guard.js';
 
 export interface RestOptions {
   readonly venue: Venue;
@@ -16,10 +18,13 @@ export interface RestOptions {
   readonly signer: LocalAccount;
   readonly now: () => number;
   readonly log: (line: string) => void;
+  readonly ledger?: OpeningLedger;
   readonly market: string;
   readonly notional: bigint;
   /** How far below the mark the bid rests, bps. Must stay inside the policy's deviation limit. */
   readonly offsetBps: number;
+  /** Vault account target (docs/VAULT_ACCOUNT.md). Omitted: the venue's own account, as before. */
+  readonly vault?: VaultGuard;
 }
 
 export async function runRest(
@@ -31,7 +36,15 @@ export async function runRest(
     );
   }
   const journal = await Journal.open(o.journalPath, o.signer, policyHash(o.policy));
-  const engine = new Engine({ venue: o.venue, policy: o.policy, journal, now: o.now });
+  const engine = new Engine({
+    venue: o.venue,
+    policy: o.policy,
+    journal,
+    now: o.now,
+    command: 'rest',
+    ...(o.ledger === undefined ? {} : { ledger: o.ledger }),
+    ...(o.vault === undefined ? {} : { vault: o.vault }),
+  });
   const s0 = await engine.snapshot([o.market]);
   const m = s0.markets[o.market];
   if (m === undefined) throw new Error(`${o.market} is not listed by the venue`);

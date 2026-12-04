@@ -19,6 +19,20 @@ description = "Hex private key literal passed to a key constructor"
 regex = '''(?i)(?:privateKeyToAccount|new\s+Wallet)\(\s*["'`](?:0x)?[0-9a-f]{64}["'`]'''
 keywords = ["privatekeytoaccount", "wallet"]
 
+# A Solana keypair file: a JSON array of 64 byte values (the seed followed by the public key).
+[[rules]]
+id = "cgp-solana-keypair-array"
+description = "Solana keypair (array of 64 byte values)"
+regex = '''\[\s*(?:\d{1,3}\s*,\s*){63}\d{1,3}\s*\]'''
+
+# A base58 secret key (64 bytes, 86 to 88 characters) assigned to a *KEY / *SECRET / *KEYPAIR name.
+# A bare base58 string of that length is NOT flagged on purpose: transaction signatures look the same.
+[[rules]]
+id = "cgp-solana-base58-secret-assignment"
+description = "Base58 Solana secret key assigned to a key or secret name"
+regex = '''(?i)[A-Z0-9_]*(?:KEY|SECRET|KEYPAIR)["']?\s*[:=]\s*["']?[1-9A-HJ-NP-Za-km-z]{86,88}\b'''
+keywords = ["key", "secret", "keypair"]
+
 [allowlist]
 description = "Well-known public test keys (anvil/hardhat accounts 0 and 1), used only in unit tests."
 regexes = ['''ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80''', '''59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d''']

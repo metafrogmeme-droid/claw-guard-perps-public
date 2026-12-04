@@ -15,11 +15,32 @@
 // RPC health gate (session rule 1, after both 2 Nov sessions ended on one timed-out read): a slow or failing
 // read pauses quoting and re-reads with backoff instead of ending the session; it ends only after a bounded
 // outage (see src/runtime/rpc-gate.ts and docs/SESSION_RULES.md).
+//
+// Venue stop reconcile (session rule 5, off by default): when `venueStops.enabled` is set, every cycle lists
+// the stop orders the venue holds for the account. A stop that is gone while its position is still open turns
+// the local stop on (Engine.reconcileVenueStops) and the session ends through the kill-switch close-out.
+//
+// External closes: a position that goes flat between two reads, without our own fill, is classified
+// (src/guard/external-close.ts) as a venue liquidation, backstop takeover, ADL, or external_flat, journaled as an
+// `external_close` receipt, and named in the trade line, the status, the result and the report. Labels only.
 import { writeFile } from 'node:fs/promises';
 
 import type { LocalAccount } from 'viem';
 
 import { Engine, type Approver } from '../engine/engine.js';
+import {
+  classifyFlat,
+  closingSide,
+  evidenceText,
+  externalRecord,
+  FlatWatch,
+  ownClosesFromReceipts,
+  type ExternalCloseRecord,
+  type FlatClassification,
+} from '../guard/external-close.js';
+import { pauseText } from '../guard/pause.js';
+import type { OpeningLedger } from '../guard/state.js';
+import { DEFAULT_VENUE_STOPS, type VenueStopsConfig } from '../guard/venue-stops.js';
 import { misbehavingScript } from '../engine/misbehave.js';
 import { bandMaker, type BandMakerConfig } from '../engine/strategy.js';
 import {
@@ -44,6 +65,7 @@ import { policyHash, type Policy } from '../gate/policy.js';
 import { formatDecimal } from '../gate/units.js';
 import { Journal } from '../receipts/journal.js';
 import { verifyChain, type VerifyResult } from '../receipts/receipt.js';
+import { tallyJournal, type JournalBooks } from './accounting.js';
 import {
   closeOut,
   DEFAULT_FLATTEN_RETRY,
@@ -53,7 +75,8 @@ import {
 import { isInfraError, RpcHealthGate, type RpcGateConfig, type RpcGateStats } from '../runtime/rpc-gate.js';
 import { deadlineWatchdog } from '../runtime/watchdog.js';
 import { StopRequestedError, stopReasonOf, timedVenue, withTimeout } from '../runtime/timeout.js';
-import type { Venue } from '../venue/types.js';
+import type { Venue, VenueSnapshot } from '../venue/types.js';
+import type { VaultGuard } from '../vault/guard.js';
 
 export interface SessionOptions {
   readonly venue: Venue;
@@ -65,6 +88,10 @@ export interface SessionOptions {
   readonly wait: (sec: number) => Promise<void>;
   readonly log: (line: string) => void;
   readonly approve: Approver;
+  /** Host daily counter and local stop. Live and sim CLI runs set this. */
+  readonly ledger?: OpeningLedger;
+  /** Vault account target (docs/VAULT_ACCOUNT.md). Omitted: the venue's own account, as before. */
+  readonly vault?: VaultGuard;
   readonly seconds: number;
   readonly cycleSec: number;
   /** Every this many cycles the scripted agent sends one intent the rules should stop. 0 = never. */
@@ -111,6 +138,13 @@ export interface SessionOptions {
   readonly rpcGate?: RpcGateConfig;
   /** Wall clock in ms, used to time reads for the RPC health gate. Default Date.now. */
   readonly clockMs?: () => number;
+  /** Session rule 5: reconcile the venue's stop orders every cycle. Off when omitted (DEFAULT_VENUE_STOPS). */
+  readonly venueStops?: VenueStopsConfig;
+  /**
+   * Who closed a position that went flat with no own evidence: venue liquidation reads before it is called
+   * external_flat, and the wait between them (an indexer can lag the chain). Default 2 reads, 2000 ms apart.
+   */
+  readonly closeReasonRetry?: { readonly attempts?: number; readonly waitMs?: number };
 }
 
 export type SessionCloseOut = Omit<CloseOutResult, 'snapshot'>;
@@ -149,8 +183,19 @@ export interface SessionResult {
   readonly profit: { readonly noEdge: number; readonly droppedNotMaker: number; readonly lossStop: boolean };
   /** RPC health gate: pauses and outage seconds in this session. */
   readonly rpc: RpcGateStats;
-  /** Session rule 3 counters (trades are estimates from snapshots). */
+  /** Session rule 3 counters (trades are estimates from snapshots, not venue P&L). */
   readonly cooldown: CooldownStats;
+  /**
+   * Positions that went flat without our own close: venue liquidation, backstop takeover, ADL, or external_flat
+   * (no own fill and no venue row). Each one is also an `external_close` receipt in the journal.
+   */
+  readonly externalCloses: readonly ExternalCloseRecord[];
+  /**
+   * Journal is the source for verdicts. `session` excludes close-out (`kill-switch`). `accepted` is venue ok;
+   * `withFill` is filled quantity above zero. Equity `pnl` is the USDso equity difference.
+   * It does not itemise fees or funding. STT gas is a different currency and is not in that difference.
+   */
+  readonly accounting: JournalBooks;
 }
 
 export async function runSession(o: SessionOptions): Promise<SessionResult> {
@@ -160,10 +205,26 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
     readMs: (o.readTimeoutSec ?? o.callTimeoutSec ?? 30) * 1000,
     writeMs: callMs * 2,
   });
+  // Session rule 5 is off unless the rules file turns it on. On, it needs a venue that can list its stop
+  // orders: refuse the start before anything is written rather than run without the check the owner asked for.
+  const venueStops = o.venueStops ?? DEFAULT_VENUE_STOPS;
+  if (venueStops.enabled && venue.stops === undefined) {
+    throw new Error('venueStops is on, but this venue cannot list stop orders; not starting');
+  }
   // one engine step is a few venue calls (snapshot + sizing + place); bound it as a whole too
   const stepMs = callMs * 4;
   const journal = await Journal.open(o.journalPath, o.signer, policyHash(o.policy));
-  const engine = new Engine({ venue, policy: o.policy, journal, now: o.now, approve: o.approve });
+  const engine = new Engine({
+    venue,
+    policy: o.policy,
+    journal,
+    now: o.now,
+    approve: o.approve,
+    command: 'session',
+    ...(o.ledger === undefined ? {} : { ledger: o.ledger }),
+    ...(o.vault === undefined ? {} : { vault: o.vault }),
+    ...(venueStops.enabled ? { stopConfirmations: venueStops.confirmations } : {}),
+  });
   const gate = new RpcHealthGate(o.rpcGate);
   const clockMs = o.clockMs ?? Date.now;
   // do not start while the RPC is failing: re-read with backoff inside the outage budget, then refuse
@@ -192,6 +253,25 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
   if (Object.keys(s0.account.positions).length > 0 || s0.orders.length > 0) {
     throw new Error('account is not flat; run `kill` first');
   }
+  // Load today's counted notional from the host ledger before the first cycle. The strategy reads it for
+  // its budget, and a ledger that cannot be read refuses the start.
+  const unread = await engine.syncLedger();
+  if (unread !== undefined) throw new Error(`host guard state could not be read at start: ${unread}`);
+  if (venueStops.enabled) {
+    // Baseline: remember the stops the venue lists now. The account is flat here, so nothing can be missing
+    // yet; a listing that cannot be read refuses the start.
+    try {
+      await engine.reconcileVenueStops();
+    } catch (e) {
+      throw new Error(
+        `venueStops is on, but the venue's stop orders could not be read at start: ${e instanceof Error ? e.message : String(e)}; not starting`,
+        { cause: e },
+      );
+    }
+    o.log(
+      `[venue stops] reconcile is on: a venue stop missing on ${String(venueStops.confirmations)} cycle(s) in a row with its position open ends the session with the local stop`,
+    );
+  }
   const startedAt = o.now();
   const deadline = startedAt + o.seconds;
   const counts: SessionCounts = {
@@ -203,7 +283,7 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
     venueOk: 0,
     cancels: 0,
   };
-  const blockedCodes: Record<string, number> = {};
+  let blockedCodes: Record<string, number> = {};
   const tally = (r: Awaited<ReturnType<Engine['submit']>>): void => {
     const d = r.decision;
     if (d.verdict === 'allowed') counts.allowed += 1;
@@ -233,6 +313,51 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
   const cooling = new LossCooldown(o.cooldown ?? DEFAULT_COOLDOWN);
   // our tracked orders at the end of the last cycle; the ones gone by the next snapshot were (most likely) filled
   let lastTracked = new Map(engine.tracked);
+  // Who closed a position that went flat: our own fill (journal), the venue (liquidation rows), or unknown.
+  // An external close is journaled and named in the trade line, the status and the report.
+  const flats = new FlatWatch(s0.account.positions, startedAt);
+  const externalCloses: ExternalCloseRecord[] = [];
+  const listLiquidations = venue.liquidations?.bind(venue);
+  // Our orders resting at the end of the last cycle that are gone now and that we did not cancel: most likely
+  // filled. A liquidation also removes resting orders, which is why venue rows are checked before this.
+  const filledSince = (since: number): ReturnType<typeof vanishedOrders> => {
+    const cancelled = new Set(
+      journal.receipts
+        .filter((r) => r.data['action'] === 'cancel' && r.data['ok'] === true && r.ts >= since)
+        .map((r) => String(r.data['orderId'])),
+    );
+    return vanishedOrders(lastTracked, engine.tracked).filter((x) => !cancelled.has(x.orderId.toString()));
+  };
+  const closeReasons = async (s: VenueSnapshot): Promise<Map<string, FlatClassification>> => {
+    const out = new Map<string, FlatClassification>();
+    for (const t of flats.observe(s.account.positions, o.now())) {
+      const side = closingSide(t.previous);
+      const c = await classifyFlat(
+        {
+          account: venue.account,
+          market: t.market,
+          pool: s.markets[t.market]?.pool ?? '',
+          from: t.from,
+          to: t.to,
+          closingSide: side,
+        },
+        {
+          own: (a, b) => ownClosesFromReceipts(journal.receipts, a, b),
+          weakOwn: filledSince(t.from).some((x) => x.market === t.market && x.side === side),
+          ...(listLiquidations === undefined ? {} : { liquidations: listLiquidations }),
+        },
+        { attempts: o.closeReasonRetry?.attempts ?? 2, waitMs: o.closeReasonRetry?.waitMs ?? 2000 },
+      );
+      out.set(t.market, c);
+      if (!c.external) continue;
+      await engine.recordExternalClose(c, 'session');
+      externalCloses.push(externalRecord(c));
+      o.log(`[close] ${t.market} went flat: ${c.label}${evidenceText(c)}`);
+    }
+    return out;
+  };
+  const tradeNote = (c: FlatClassification | undefined): string =>
+    c?.external === true ? ` (${c.label})` : '';
   const skewCfg: SkewMakerConfig = {
     ...DEFAULT_SKEW,
     ...o.skew,
@@ -318,8 +443,20 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
     `[session] start equity ${formatDecimal(s0.account.equity, 18)} USDso, until ${new Date(deadline * 1000).toISOString()}`,
   );
 
+  // host pause flag: true while the last cycle was held by it
+  let hostHeld = false;
   // one trading cycle; returns a stop reason to end the session, or undefined to go on
   const cycle = async (): Promise<string | undefined> => {
+    // Host pause flag, read before the cycle does anything. On or unreadable: this cycle still reads the
+    // account and runs the stops below, pulls resting opening orders, and sends nothing that opens.
+    const flag =
+      o.ledger === undefined
+        ? undefined
+        : await o.ledger.pause({ command: 'session', scope: 'cycle', now: o.now() });
+    const held = flag === undefined || flag.state === 'off' ? undefined : pauseText(flag);
+    if (held !== undefined) o.log(`[host pause] ${held}; cycle ${String(cycles + 1)} sends no opening order`);
+    else if (hostHeld) o.log('[host pause] flag is off; quoting resumes');
+    hostHeld = held !== undefined;
     // read phase: every read is timed; a slow read pauses quoting like a failed one
     cycles += 1;
     let slowest = 0;
@@ -336,6 +473,22 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
     if (await timedRead(() => engine.watch(), 'kill switch check')) {
       return `kill switch: ${engine.killSwitch.reason ?? ''}`;
     }
+    if (o.policy.reduceAtHealth !== undefined) {
+      // Keeper: below reduceAtHealth it sends a reduce-only order through the gate; at health 0 or on a
+      // liquidation flag it trips the kill switch, and the session ends as it does on a drawdown trip.
+      const kept = await timedRead(() => engine.keep(), 'keeper');
+      if (kept?.step.action === 'kill') return `kill switch: ${engine.killSwitch.reason ?? ''}`;
+      if (kept?.step.action === 'reduce') o.log(`[keeper] ${kept.step.why}`);
+    }
+    if (venueStops.enabled) {
+      // A read like the others: a listing that fails or times out goes to the RPC gate below (pause, re-read)
+      // and never trips the stop by itself. Only a stop confirmed missing with its position open does.
+      const missing = await timedRead(() => engine.reconcileVenueStops(), 'venue stops');
+      if (missing !== undefined && missing.length > 0) {
+        o.log(`[venue stops] ${engine.killSwitch.reason ?? 'venue stop missing'}; local stop is on`);
+        return `kill switch: ${engine.killSwitch.reason ?? ''}`;
+      }
+    }
     const s = await timedRead(() => engine.snapshot(), 'snapshot');
     equity = s.account.equity;
     const g = gate.onRead(slowest, o.now());
@@ -349,6 +502,7 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
       rule2.lossStop = true;
       return lossStop;
     }
+    const why = await bounded(closeReasons(s), 'close reason');
     const closed = trades.observe(
       s.account.positions,
       s.markets,
@@ -356,12 +510,21 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
       o.now(),
     );
     for (const t of closed)
-      o.log(`[trade] ${t.market} ${t.side} closed, est. pnl ${formatDecimal(t.pnl, 18)} USDso`);
+      o.log(
+        `[trade] ${t.market} ${t.side} closed${tradeNote(why.get(t.market))}, est. pnl ${formatDecimal(t.pnl, 18)} USDso`,
+      );
     const cool = cooling.record(closed, o.now());
     if (cool !== undefined) {
       o.log(`[cooldown] ${cool}`);
       for (const c of cooling.openingOrders([...engine.tracked.values()], s.account.positions)) {
         await bounded(engine.cancel(c, 'cooldown'), 'cooldown cancel');
+        counts.cancels += 1;
+      }
+    }
+    if (held !== undefined) {
+      // pull what would open or add; a cancel only removes risk. Tried again each held cycle.
+      for (const c of cooling.openingOrders([...engine.tracked.values()], s.account.positions)) {
+        await bounded(engine.cancel(c, 'host pause'), 'host pause cancel');
         counts.cancels += 1;
       }
     }
@@ -392,8 +555,10 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
       await bounded(engine.cancel(c, 'requote'), 'requote cancel');
       counts.cancels += 1;
     }
-    for (const it of kept) tally(await bounded(engine.submit(it), 'quote'));
-    if (o.probeEvery > 0 && cycles % o.probeEvery === 0) {
+    // held by the host pause flag: only reduce-only intents go on; the engine refuses an opening anyway
+    const sendable = held === undefined ? kept : kept.filter((it) => it.reduceOnly);
+    for (const it of sendable) tally(await bounded(engine.submit(it), 'quote'));
+    if (held === undefined && o.probeEvery > 0 && cycles % o.probeEvery === 0) {
       const first = o.policy.markets[0];
       const m = first === undefined ? undefined : s.markets[first];
       if (m !== undefined) {
@@ -414,7 +579,8 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
         `[session] cycle ${String(cycles)}: allowed ${String(counts.allowed)}, blocked ${String(counts.blocked)}, needs your OK ${String(counts.needsOk)}, equity ${formatDecimal(equity, 18)}`,
       );
     }
-    await status(cooling.active(o.now()) ? 'running (cooldown: reduce only)' : 'running');
+    if (held !== undefined) await status('paused: host', { hostPause: held });
+    else await status(cooling.active(o.now()) ? 'running (cooldown: reduce only)' : 'running');
     await sessionWait(o.cycleSec);
     return undefined;
   };
@@ -495,6 +661,35 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
     log: o.log,
     retry: o.flatten ?? DEFAULT_FLATTEN_RETRY,
   });
+  // one more read for the trade estimate: a round trip closed only here never appeared in the loop. A position
+  // the venue closed since the last cycle is named for what it was, not "closed at close-out".
+  if (co.snapshot !== undefined) {
+    const snap = co.snapshot;
+    const why = await withTimeout(closeReasons(snap), stepMs, 'close reason').catch((e: unknown) => {
+      o.log(`[close] close reason at close-out failed: ${e instanceof Error ? e.message : String(e)}`);
+      return new Map<string, FlatClassification>();
+    });
+    const closedNow = trades.observe(
+      snap.account.positions,
+      snap.markets,
+      vanishedOrders(lastTracked, engine.tracked),
+      o.now(),
+    );
+    for (const t of closedNow) {
+      const c = why.get(t.market);
+      const how = c?.external === true ? `closed: ${c.label}` : 'closed at close-out';
+      o.log(`[trade] ${t.market} ${t.side} ${how}, est. pnl ${formatDecimal(t.pnl, 18)} USDso`);
+    }
+    cooling.record(closedNow, o.now());
+  }
+  const accounting = tallyJournal(journal.receipts);
+  counts.allowed = accounting.session.allowed;
+  counts.blocked = accounting.session.blocked;
+  counts.needsOk = accounting.session.needsOk;
+  counts.ownerYes = accounting.session.ownerYes;
+  counts.sent = accounting.session.sent;
+  counts.venueOk = accounting.session.accepted;
+  blockedCodes = { ...accounting.session.blockedCodes };
   const flat = co.flat;
   if (flat && engine.killSwitch.tripped) {
     // re-arm only once flat; a NOT flat account keeps the kill switch on
@@ -520,15 +715,20 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
     errors: co.errors,
     retries: co.retries,
   };
-  await status(flat ? 'done, flat' : 'done, NOT flat: run `pnpm cli kill`', {
+  const externalNote =
+    externalCloses.length === 0
+      ? ''
+      : `; external close: ${externalCloses.map((e) => `${e.market} ${e.label}`).join(', ')}`;
+  await status(`${flat ? 'done, flat' : 'done, NOT flat: run `pnpm cli kill`'}${externalNote}`, {
     stopReason,
     closeOut: {
       ...closeOutReport,
       positions: Object.fromEntries(Object.entries(co.positions).map(([k, v]) => [k, v.toString()])),
     },
+    ...(externalCloses.length === 0 ? {} : { externalCloses }),
   });
   o.log(
-    `[session] done: ${String(cycles)} cycles, ${flat ? 'flat' : 'NOT flat'}, pnl ${formatDecimal(endEquity - s0.account.equity, 18)} USDso, ${String(check.count)} receipts`,
+    `[session] done: ${String(cycles)} cycles, ${flat ? 'flat' : 'NOT flat'}${externalNote}, pnl ${formatDecimal(endEquity - s0.account.equity, 18)} USDso, ${String(check.count)} receipts`,
   );
   if (!flat)
     o.log(
@@ -550,6 +750,8 @@ export async function runSession(o: SessionOptions): Promise<SessionResult> {
     closeOut: closeOutReport,
     profit: rule2,
     cooldown: cooling.stats(),
+    externalCloses,
+    accounting,
     watchdogFired: dog.fired,
     ...(dog.reason === undefined ? {} : { watchdogReason: dog.reason }),
     clockJumps: dog.jumps,

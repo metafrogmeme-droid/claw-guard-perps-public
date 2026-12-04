@@ -38,5 +38,10 @@
   },
   "bin": {
     "claw-guard": "src/cli/main.ts"
+  },
+  "pnpm": {
+    "overrides": {
+      "ws": "8.23.1"
+    }
   }
 }

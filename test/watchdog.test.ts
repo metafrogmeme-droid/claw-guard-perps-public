@@ -241,6 +241,27 @@ describe('timedVenue', () => {
     expect('bookTop' in timedVenue(noTop)).toBe(false);
     expect('bookTop' in timedVenue(venue)).toBe(true);
   });
+
+  it('passes the liquidation read through as a bounded read, and only when the venue has one', async () => {
+    const { venue } = sim();
+    const bare: Venue = {
+      mode: 'sim',
+      account: venue.account,
+      sender: venue.sender,
+      snapshot: () => never(),
+      sizing: () => never(),
+      place: () => never(),
+      cancel: () => never(),
+      close: () => never(),
+    };
+    expect('liquidations' in timedVenue(bare)).toBe(false);
+    venue.setPosition('BTC-PERP', 13_000n);
+    venue.liquidate('BTC-PERP', 'PositionLiquidated');
+    const rows = await timedVenue(venue).liquidations?.();
+    expect(rows?.map((r) => r.kind)).toEqual(['PositionLiquidated']);
+    const hung = timedVenue({ ...bare, liquidations: () => never() }, { readMs: 10, writeMs: 10 });
+    await expect(hung.liquidations?.()).rejects.toThrow(/liquidations timed out/);
+  });
 });
 
 describe('session runner: hangs, deadline watchdog, signals', () => {

@@ -65,6 +65,13 @@ function row(r: Receipt, o: TraceOptions): string {
       .join('')}`;
     if (d['ownerOk'] !== undefined) detail += `<br>owner OK: ${d['ownerOk'] === true ? 'yes' : 'no'}`;
     if (str(i['reason']) !== '') detail += `<br><i>${esc(str(i['reason']))}</i>`;
+  } else if (r.kind === 'execution' && d['action'] === 'external_close') {
+    // a position that went flat without our own close (venue liquidation, backstop takeover, ADL, unknown)
+    cls = 'external-close';
+    what = `external close: ${esc(str(d['market']))}`;
+    const ev = obj(d['evidence']);
+    const kinds = Array.isArray(ev['kinds']) ? (ev['kinds'] as unknown[]).map((k) => str(k)).join('+') : '';
+    detail = `<b>${esc(str(d['closeReason']))}</b> ${esc(str(d['label']))}${kinds === '' ? '' : `<br><code>${esc(kinds)}</code>`}${str(ev['venueTxHash']) === '' ? '' : `<br>venue tx <code>${esc(str(ev['venueTxHash']))}</code>`}`;
   } else if (r.kind === 'execution') {
     const ok = d['ok'] === true;
     cls = ok ? 'exec-ok' : d['benign'] === true ? 'exec-benign' : 'exec-fail';
@@ -72,6 +79,8 @@ function row(r: Receipt, o: TraceOptions): string {
     detail = ok
       ? `sent${str(d['filled']) !== '' && str(d['filled']) !== '0' ? `, filled ${esc(str(d['filled']))}` : ''}`
       : `venue said: ${esc(str(d['errorName']) || str(d['error']))}`;
+    // a cancel or a reduce-only order that went to the owner without a clean pre-send simulation
+    if (str(d['simulation']) !== '') detail += `<br>${esc(str(d['simulation']))}`;
   } else {
     what = `kill switch: ${esc(str(d['action']))}`;
     detail = esc(str(d['reason']));
@@ -102,7 +111,7 @@ th{background:#f0f0f0;position:sticky;top:0}code{font-size:12px}
 tr.allowed td:first-child{border-left:4px solid #1e8e3e}tr.blocked td:first-child{border-left:4px solid #d93025}
 tr.needs_ok td:first-child{border-left:4px solid #f29900}tr.exec-ok td:first-child{border-left:4px solid #1a73e8}
 tr.exec-benign td:first-child{border-left:4px solid #9aa0a6}tr.exec-fail td:first-child{border-left:4px solid #a50e0e}
-tr.kill_switch{background:#fff4e5}
+tr.kill_switch{background:#fff4e5}tr.external-close{background:#fdecea}
 </style></head><body>
 <h1>${esc(o.title)}</h1>
 <div class="meta">Signer <code>${esc(signer)}</code> · policy <code>${esc(short(policy))}</code> · Allowed ${String(counts.allowed)} · Blocked ${String(counts.blocked)} · Needs your OK ${String(counts.needs_ok)}</div>

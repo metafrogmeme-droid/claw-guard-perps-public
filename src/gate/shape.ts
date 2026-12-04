@@ -14,6 +14,7 @@ const KEYS: ReadonlySet<string> = new Set([
   'agent',
   'reason',
   'assumedBaseDecimals',
+  'expireTimestampNs',
 ]);
 
 export interface ShapeCheck {
@@ -34,7 +35,18 @@ export function checkShape(raw: unknown): ShapeCheck {
   }
   const o = raw as Record<string, unknown>;
   for (const k of Object.keys(o)) if (!KEYS.has(k)) fatal.push(`unknown field "${k.slice(0, 40)}"`);
-  const { market, side, orderType, price, quantity, reduceOnly, agent, reason, assumedBaseDecimals } = o;
+  const {
+    market,
+    side,
+    orderType,
+    price,
+    quantity,
+    reduceOnly,
+    agent,
+    reason,
+    assumedBaseDecimals,
+    expireTimestampNs,
+  } = o;
   if (typeof market !== 'string') fatal.push(`market must be a string, got ${describe(market)}`);
   if (typeof side !== 'string' || !SIDES.includes(side))
     fatal.push(`side must be "long" or "short", got ${describe(side)}`);
@@ -54,6 +66,13 @@ export function checkShape(raw: unknown): ShapeCheck {
     if (typeof assumedBaseDecimals !== 'number' || !Number.isInteger(assumedBaseDecimals))
       fatal.push(`assumedBaseDecimals must be a whole number, got ${describe(assumedBaseDecimals)}`);
     else if (assumedBaseDecimals < 0) values.push('assumedBaseDecimals must not be negative');
+  }
+  if (expireTimestampNs !== undefined) {
+    if (typeof expireTimestampNs !== 'bigint')
+      fatal.push(`expireTimestampNs must be a bigint, got ${describe(expireTimestampNs)}`);
+    else if (expireTimestampNs <= 0n) values.push('expireTimestampNs must be positive');
+    else if (expireTimestampNs > 18_446_744_073_709_551_615n)
+      values.push('expireTimestampNs does not fit the pool uint64');
   }
   return { fatal, values };
 }

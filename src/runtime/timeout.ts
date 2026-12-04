@@ -7,8 +7,10 @@ import type {
   CancelResult,
   PlaceResult,
   Venue,
+  VenueLiquidation,
   VenueMarket,
   VenueSnapshot,
+  VenueStopOrder,
 } from '../venue/types.js';
 
 /** A call did not settle inside its bound. */
@@ -118,12 +120,14 @@ export function timedVenue(v: Venue, b: CallBounds = DEFAULT_BOUNDS): Venue {
   };
   const timed: Venue = {
     mode: v.mode,
+    chain: v.chain,
     account: v.account,
     sender: v.sender,
     snapshot: (names: readonly string[]): Promise<VenueSnapshot> => read(v.snapshot(names), 'snapshot'),
     sizing: (m: VenueMarket, i: OrderIntent): Promise<VenueSizing> => read(v.sizing(m, i), 'sizing'),
     place: (m: VenueMarket, i: OrderIntent): Promise<PlaceResult> =>
-      write(v.place(m, i), 'place', { ok: false, filled: 0n }),
+      // a place that timed out may still land: mark it so the daily notional stays counted
+      write(v.place(m, i), 'place', { ok: false, filled: 0n, uncertain: true }),
     cancel: (m: VenueMarket, o: RestingOrder): Promise<CancelResult> =>
       write(v.cancel(m, o), 'cancel', { ok: false }),
     close: (): Promise<void> => withTimeout(v.close(), b.readMs, 'venue close').catch(() => undefined),
@@ -131,6 +135,15 @@ export function timedVenue(v: Venue, b: CallBounds = DEFAULT_BOUNDS): Venue {
   const top = v.bookTop?.bind(v);
   if (top !== undefined) {
     timed.bookTop = (m: VenueMarket): Promise<BookTop | undefined> => read(top(m), 'book top');
+  }
+  const stops = v.stops?.bind(v);
+  if (stops !== undefined) {
+    timed.stops = (names: readonly string[]): Promise<readonly VenueStopOrder[]> =>
+      read(stops(names), 'stops');
+  }
+  const liquidations = v.liquidations?.bind(v);
+  if (liquidations !== undefined) {
+    timed.liquidations = (): Promise<readonly VenueLiquidation[]> => read(liquidations(), 'liquidations');
   }
   return timed;
 }

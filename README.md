@@ -47,7 +47,7 @@ pnpm install
 pnpm test                          # unit, fuzz and cross-language tests, no network
 pnpm cli demo --sim                # simulated venue: scripted agent + band maker, receipts + HTML trace
 cp .env.example ~/.config/claw-guard-perps/env && chmod 600 ~/.config/claw-guard-perps/env  # fill PRIVATE_KEY
-pnpm cli doctor                    # network, gas, margin, marks, link status, funding plan
+pnpm cli doctor                    # network, gas, margin, marks, link status, venue stops, funding plan
 pnpm cli fund                      # gas / margin / voucher check; simulates the voucher claim first
 pnpm cli demo --live               # same demo against dreamDEX on Tokyo testnet
 pnpm cli fill --live --yes         # one minimal taker order (Needs your OK, approved by --yes), then a reduce-only close
@@ -60,12 +60,28 @@ pnpm cli watch --react             # Somnia Reactivity: react to on-chain stops 
 pnpm cli stop --reason r           # remote stop: anchor a kill-switch receipt; every watcher flattens
 pnpm cli rearm runs/<stop>.jsonl   # anchor the matching re-arm
 pnpm cli rest --live               # one resting post-only bid (Allowed), something for a stop to cancel
+pnpm cli oneshot --sim --side long --offset-bps 25
+                                   # ETH-only one post-only order; asks before sending; no --yes (docs/ONESHOT.md)
 ```
 
 Linked-wallet mode: in the dreamDEX app, Link a Bot with the key's address, then set `OWNER_ADDRESS` to the app
 wallet. The key pays gas and places orders for the owner; it cannot withdraw.
 
-Testnet only: the network module refuses mainnet chain ids.
+Vault account (draft, link model unconfirmed): `--vault <file>` on `doctor`, `rest`, `fill`, `kill` and `session`
+trades for a dreamDEX vault account through the linked key, under that vault's own order, position and daily caps.
+See [docs/VAULT_ACCOUNT.md](docs/VAULT_ACCOUNT.md).
+
+The dreamDEX path is testnet only: the network module refuses mainnet chain ids.
+
+## Solana (Velocity devnet, admin-only, off by default)
+
+A liquidation guard and keeper, plus a thin adapter for a Velocity account on Solana **devnet**. The bot key is a
+delegate: it can place and cancel orders and cannot withdraw. Before anything is signed, a transaction guard checks the
+exact message bytes against the order the gate let through, and a live run first simulates those same bytes on the
+node. Nothing Solana-related runs unless `CGP_SOLANA` is exactly `1` or `true`, and only the devnet genesis hash is
+accepted; mainnet is refused. The scripted run (`demo --sim --venue solana-sim`) works end to end in memory. The
+live Velocity devnet path is built and tested against fixtures, but has not been run with a signature. Details,
+limits and open items: [docs/SOLANA.md](docs/SOLANA.md).
 
 ## Somnia Reactivity
 
@@ -84,6 +100,7 @@ See [docs/PROOF.md](docs/PROOF.md) for contract address and transaction hashes.
 - [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
 - [docs/DECISIONS.md](docs/DECISIONS.md)
 - [docs/REACTIVITY.md](docs/REACTIVITY.md)
+- [docs/SOLANA.md](docs/SOLANA.md)
 - [feedback/](feedback/): reproducible reports on the perps SDK, contracts and docs
 
 ## X posts

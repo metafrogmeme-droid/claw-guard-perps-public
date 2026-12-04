@@ -9,6 +9,13 @@
 //   fund [--yes]         funding check: gas, margin, voucher; --yes claims the voucher when a claim would pass
 //   fill --sim | --live [--yes] [--market M]  one minimal taker order (Needs your OK), then a reduce-only close
 //   rest --sim | --live [--market M]  one resting post-only bid (Allowed), for the Reactivity demo
+//   guard-state status|init|pause [--reason r]|resume
+//                        read or create the local stop, daily counter and host pause flag; pause and resume
+//                        set the flag. No key. See docs/GUARD_STATE.md
+//   oneshot --sim | --live --side long|short --offset-bps N
+//                        ETH-only one post-only order under the one-shot caps (not the session defaults).
+//                        Prints the exact order and asks [y/N]. Does not accept --yes. Rest is 15 minutes,
+//                        then cancel or reduce-only close. No requote.
 //   session --sim | --live [--hours H] [--cycle S] [--probe N] [--call-timeout S] [--grace S] [--closeout S]
 //                        [--rules file.json] (session rules: docs/SESSION_RULES.md)
 //                        long run under the session policy; every call time-bounded, a deadline watchdog and
@@ -27,35 +34,59 @@
 //   watch [--react] [--seconds N]  Somnia Reactivity (somnia_watch) on ClawGuardReceipts; --react trips the
 //                        local kill switch the moment an on-chain stop lands for this signer. Heartbeat and stall
 //                        detector on each socket; ends on time even if a call hangs (hard stop at N + 120 s)
+//   --vault file.json    doctor, rest, fill, kill and session only: trade FOR a dreamDEX vault account through the
+//                        linked bot key, under that vault's caps (docs/VAULT_ACCOUNT.md; the vault link model is
+//                        unconfirmed). Every other command refuses it.
+//   --venue name         only with CGP_SOLANA=1 (admin, Solana devnet; docs/SOLANA.md). Off: refused, and not in
+//                        the usage text. `doctor --venue velocity-devnet` is read-only; `demo --venue
+//                        velocity-devnet` asks at the terminal before every signature; `demo --sim --venue
+//                        solana-sim` runs in memory. Every other command refuses a Solana venue.
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 
+import { isKey } from '../chain/solana/base58.js';
+import { httpRpc } from '../chain/solana/rpc.js';
+import type { Confirm } from '../chain/solana/sender.js';
+import { signerFromKeypairJson } from '../chain/solana/signer.js';
+import { RpcVelocityReader } from '../chain/solana/velocity-reader.js';
 import { DEMO_POLICY, parsePolicy, policyHash, SESSION_POLICY, type Policy } from '../gate/policy.js';
 import { formatDecimal, usd } from '../gate/units.js';
 import { Engine, type Approver } from '../engine/engine.js';
-import { Journal, readJournal } from '../receipts/journal.js';
+import { Journal, readJournal, readJournalDir } from '../receipts/journal.js';
 import { anchorJournal, deployReceipts, readStopped } from '../receipts/anchor-viem.js';
 import { StopWatcher, type StopCause, type WatchEvent } from '../reactivity/watch.js';
 import { WsReactivityTransport } from '../reactivity/ws.js';
-import { PositionGuard } from '../reactivity/positions.js';
+import { flatReasonHandler, PositionGuard } from '../reactivity/positions.js';
 import { verifyChain } from '../receipts/receipt.js';
 import { renderTrace } from '../trace/html.js';
+import { evmAddress } from '../venue/address.js';
 import { DreamdexVenue } from '../venue/dreamdex.js';
 import { resolveNetwork, TOKYO_RECEIPTS, TOKYO_TESTNET, txUrl } from '../venue/network.js';
 import { SimVenue } from '../venue/sim.js';
 import { simMarkets } from '../venue/sim-markets.js';
 import { fundingPlan } from '../venue/funding.js';
 import type { Venue } from '../venue/types.js';
+import { VelocityVenue } from '../venue/velocity.js';
 import { runDemo } from './demo.js';
 import { runFill } from './fill.js';
 import { runRest } from './rest.js';
 import { DEFAULT_RUNTIME_RULES, parseRuntimeRules } from './rules.js';
 import { renderSessionReport } from './report.js';
 import { runSession } from './session.js';
+import {
+  liveVelocitySender,
+  runSolanaDoctor,
+  runSolanaSimDemo,
+  signaturePrompt,
+  SOLANA_DEMO_POLICY,
+} from './solana.js';
+import { resolveVenueArg, usageWithVenues, venueAllowedFor, type VenueName } from './venue-arg.js';
 import { probeMarkdown, runProbes } from '../engine/probes.js';
 import { parseSkewConfig } from '../engine/profit-rules.js';
 import { DEFAULT_STRATEGY_RULES, parseStrategyRules } from '../engine/strategy-rules.js';
@@ -63,6 +94,18 @@ import { hardBackstop } from '../runtime/watchdog.js';
 import { timedVenue, withTimeout } from '../runtime/timeout.js';
 import { loadEnv, ownerFrom, privateKeyFrom } from './env.js';
 import { killAccountLine, killStopLine, stoppedMessage } from './stop.js';
+import { parseOneshotArgs } from '../oneshot/args.js';
+import { ONESHOT_POLICY, runOneshot } from '../oneshot/run.js';
+import { GuardStateError, GuardStore, HOST_GUARD_DIR, HOST_GUARD_FILE } from '../guard/state.js';
+import { clearHostPause, pauseText, readHostPause, setHostPause } from '../guard/pause.js';
+import {
+  parseVaultConfig,
+  VAULT_COUNTER_ROOT,
+  VaultDayStore,
+  VaultGuard,
+  vaultTarget,
+  type VaultConfig,
+} from '../vault/index.js';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -90,6 +133,10 @@ const { values, positionals } = parseArgs({
     closeout: { type: 'string' },
     rules: { type: 'string' },
     stall: { type: 'string' },
+    side: { type: 'string' },
+    'offset-bps': { type: 'string' },
+    vault: { type: 'string' },
+    venue: { type: 'string' },
   },
 });
 const cmd = positionals[0] ?? 'help';
@@ -97,6 +144,27 @@ const log = (s: string): void => {
   process.stdout.write(`${s}\n`);
 };
 const nowSec = (): number => Math.floor(Date.now() / 1000);
+
+/**
+ * Live and sim submits share the host guard files. Missing, corrupt, or stopped state refuses the run, and so
+ * does the host pause flag when it is on or cannot be read (the refusal goes to runs/host-pause.log).
+ */
+async function requireHostGuard(now: number): Promise<GuardStore> {
+  const store = new GuardStore(HOST_GUARD_FILE, HOST_GUARD_DIR);
+  const view = await store.view(now);
+  if (view.stopped) throw new GuardStateError('stop', view.stopReason ?? 'local stop is on');
+  const flag = await store.pause({ command: cmd, scope: 'start', now });
+  if (flag.state !== 'off') throw new GuardStateError('paused', `${pauseText(flag)}; ${cmd} not started`);
+  return store;
+}
+
+function headSha(): string {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  } catch {
+    return 'unknown';
+  }
+}
 
 async function loadPolicy(): Promise<Policy> {
   if (values.policy === undefined)
@@ -109,9 +177,38 @@ async function loadPolicy(): Promise<Policy> {
 /** Bound for one-off network steps in the CLI (connect, stop flag read, anchoring), in ms. */
 const STEP_MS = 60_000;
 
-async function liveVenue(): Promise<DreamdexVenue> {
+/** Commands wired for a vault account. Every other command refuses --vault. */
+const VAULT_COMMANDS: readonly string[] = ['doctor', 'rest', 'fill', 'kill', 'session'];
+
+/** Sender of a --sim vault run whose config names no botKey. The sim has no key; this only keeps it apart. */
+const SIM_VAULT_SENDER = '0x0000000000000000000000000000000000000b07';
+
+/** The vault config from --vault, or undefined. Example: docs/vault-account.example.json. */
+async function loadVault(): Promise<VaultConfig | undefined> {
+  if (values.vault === undefined) return undefined;
+  return parseVaultConfig(JSON.parse(await readFile(values.vault, 'utf8')));
+}
+
+/** Sim options for a vault run: the sim account is the vault account, the sender a separate key. */
+function simVault(vault: VaultConfig | undefined): { account?: `0x${string}`; sender?: `0x${string}` } {
+  return vault === undefined ? {} : { account: vault.vaultAccount, sender: vault.botKey ?? SIM_VAULT_SENDER };
+}
+
+/**
+ * The vault guard for a venue: the live venue's verified chain id, or Tokyo testnet for the sim (which stands in
+ * for it). The per-vault daily counter lives in runs/vaults/<account>/.
+ */
+function vaultGuard(vault: VaultConfig, venue: Venue): VaultGuard {
+  return VaultGuard.create({
+    config: vault,
+    chainId: venue instanceof DreamdexVenue ? venue.chainId : TOKYO_TESTNET.chainId,
+    counter: new VaultDayStore(VAULT_COUNTER_ROOT, vault.vaultAccount),
+  });
+}
+
+async function liveVenue(vault?: VaultConfig): Promise<DreamdexVenue> {
   const env = loadEnv(values.env);
-  const owner = ownerFrom(env);
+  const owner = vaultTarget(ownerFrom(env), vault);
   return withTimeout(
     DreamdexVenue.create({
       privateKey: privateKeyFrom(env),
@@ -180,10 +277,15 @@ function describe(ev: WatchEvent): string {
   return `${ev.name} journal ${ev.journal} seq ${ev.seq.toString()}${extra}${flag}`;
 }
 
-async function writeTrace(journalPath: string, outPath: string, explorer: string | undefined): Promise<void> {
+async function writeTrace(
+  journalPath: string,
+  outPath: string,
+  explorer: string | undefined,
+  baseDecimals?: Readonly<Record<string, number>>,
+): Promise<void> {
   const receipts = await readJournal(journalPath);
   const check = await verifyChain(receipts);
-  const dec = Object.fromEntries(simMarkets(0).map((m) => [m.market, m.baseDecimals]));
+  const dec = baseDecimals ?? Object.fromEntries(simMarkets(0).map((m) => [m.market, m.baseDecimals]));
   await writeFile(
     outPath,
     renderTrace(receipts, check, {
@@ -195,18 +297,192 @@ async function writeTrace(journalPath: string, outPath: string, explorer: string
   log(`trace written to ${outPath}`);
 }
 
+// ---- Solana (Velocity devnet), behind CGP_SOLANA. Logic and tests: src/cli/solana.ts, docs/SOLANA.md. ----
+
+const SOLANA_DEVNET_RPC = 'https://api.devnet.solana.com';
+
+/** The RPC URL and the user account, from the environment or the env file. No key is read here. */
+function solanaSettings(env: Readonly<Record<string, string | undefined>>): {
+  rpcUrl: string;
+  userAccount: string;
+} {
+  const userAccount = env['VELOCITY_USER_ACCOUNT'];
+  if (userAccount === undefined || !isKey(userAccount)) {
+    throw new Error(
+      'VELOCITY_USER_ACCOUNT is missing or not a base58 address (the Velocity user account the delegate trades for).',
+    );
+  }
+  return { rpcUrl: env['SOLANA_RPC_URL'] ?? SOLANA_DEVNET_RPC, userAccount };
+}
+
+async function solanaPolicy(): Promise<Policy> {
+  return values.policy === undefined ? parsePolicy(SOLANA_DEMO_POLICY) : loadPolicy();
+}
+
+const solanaDecimals = (policy: Policy): Record<string, number> =>
+  Object.fromEntries(policy.markets.map((m) => [m, 9]));
+
+/** Read-only. Needs the delegate's public address, never its key. */
+async function solanaDoctor(): Promise<void> {
+  const env = loadEnv(values.env);
+  const { rpcUrl, userAccount } = solanaSettings(env);
+  const delegate = env['SOLANA_DELEGATE_ADDRESS'];
+  if (delegate === undefined || !isKey(delegate)) {
+    throw new Error(
+      'SOLANA_DELEGATE_ADDRESS is missing or not a base58 address (the delegate public key; doctor needs no private key).',
+    );
+  }
+  await withTimeout(
+    runSolanaDoctor({
+      env,
+      reader: new RpcVelocityReader(httpRpc(rpcUrl)),
+      delegate,
+      userAccount,
+      policy: await solanaPolicy(),
+      now: nowSec,
+      log,
+    }),
+    STEP_MS * 2,
+    'read Velocity on Solana devnet',
+  );
+}
+
+/** In memory: no network, no key. The journal goes to runs/solana-sim/, which the host guard does not read. */
+async function solanaSimDemo(): Promise<void> {
+  const base = values.out ?? `runs/solana-sim/${stamp()}`;
+  await mkdir(dirname(`${base}.jsonl`), { recursive: true });
+  const r = await runSolanaSimDemo({
+    env: loadEnv(values.env),
+    journalPath: `${base}.jsonl`,
+    signer: privateKeyToAccount(generatePrivateKey()),
+    log,
+    startAt: nowSec(),
+  });
+  if (!r.check.ok) process.exitCode = 2;
+  await writeTrace(`${base}.jsonl`, `${base}.html`, undefined, solanaDecimals(r.engine.policy));
+}
+
+/**
+ * Asked before every signature on Solana devnet: orders, cancels and kill-switch reduces alike. It needs a
+ * terminal and the typed word yes. --yes is not read here, and without a terminal nothing is signed. By the
+ * time it is asked the node has been asked to run the bytes (the [simulation] line above the prompt). For a
+ * cancel or a reduce-only order it did not run cleanly, the prompt starts with "Needs your OK: <code>".
+ */
+const ttySignatureConfirm: Confirm = async (r) => {
+  if (!process.stdin.isTTY) return false;
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const a = await rl.question(signaturePrompt(r));
+  rl.close();
+  return a.trim().toLowerCase() === 'yes';
+};
+
+/** Live on Solana devnet with the delegate key. Every signature is confirmed at the terminal. */
+async function velocityDemo(): Promise<void> {
+  const env = loadEnv(values.env);
+  const { rpcUrl, userAccount } = solanaSettings(env);
+  const keyPath = env['SOLANA_DELEGATE_KEYPAIR'];
+  if (keyPath === undefined || keyPath === '') {
+    throw new Error(
+      'SOLANA_DELEGATE_KEYPAIR is not set (path to the delegate keypair file, kept outside the repo).',
+    );
+  }
+  const rpc = httpRpc(rpcUrl);
+  // The node is asked to run each transaction before the prompt is shown. Without a clean run an order that
+  // can open or add is not signed; a cancel or a reduce-only order is still offered, and the prompt says so.
+  const sender = liveVelocitySender({
+    env,
+    rpc,
+    signer: signerFromKeypairJson(await readFile(keyPath, 'utf8')),
+    confirm: ttySignatureConfirm,
+    log,
+  });
+  const policy = await solanaPolicy();
+  const ledger = await requireHostGuard(nowSec());
+  const venue = await withTimeout(
+    VelocityVenue.create({ env, reader: new RpcVelocityReader(rpc), sender, userAccount, now: nowSec }),
+    STEP_MS,
+    'connect to Velocity on Solana devnet',
+  );
+  // Receipts are signed by the gate signer (an EVM-style key, as for dreamDEX), not by the delegate.
+  const gateKey = env['GATE_SIGNER_PRIVATE_KEY'];
+  const receiptKey =
+    gateKey !== undefined && /^0x[0-9a-fA-F]{64}$/.test(gateKey)
+      ? (gateKey as `0x${string}`)
+      : generatePrivateKey();
+  if (receiptKey !== gateKey)
+    log('receipts are signed with a one-off key (GATE_SIGNER_PRIVATE_KEY is not set)');
+  const base = values.out ?? `runs/velocity/${stamp()}`;
+  await mkdir(dirname(`${base}.jsonl`), { recursive: true });
+  try {
+    const r = await runDemo({
+      venue,
+      policy,
+      ledger,
+      journalPath: `${base}.jsonl`,
+      signer: privateKeyToAccount(receiptKey),
+      now: nowSec,
+      wait: (sec) => new Promise((res) => setTimeout(res, sec * 1000)),
+      log,
+      approve: ttyApprover,
+      cycles: Number(values.cycles ?? '1'),
+      showcaseMarket: values.market ?? 'SOL-PERP',
+      quoteNotional: usd('10.5'),
+    });
+    log(`scripted agent: ${String(r.scriptMatches)}/${String(r.scriptTotal)} verdicts as written`);
+  } finally {
+    await venue.close();
+  }
+  await writeTrace(`${base}.jsonl`, `${base}.html`, undefined, solanaDecimals(policy));
+}
+
+/** --venue for this run. Without the option nothing Solana is touched and the env file is not read here. */
+function venueForRun(): VenueName {
+  const name = resolveVenueArg(values.venue, values.venue === undefined ? process.env : loadEnv(values.env));
+  if (!venueAllowedFor(cmd, name)) {
+    throw new Error(`${cmd} is not wired for --venue ${name}; see docs/SOLANA.md for the commands that are`);
+  }
+  if (name !== 'dreamdex' && values.vault !== undefined) throw new Error('--vault works on dreamDEX only');
+  return name;
+}
+
 async function main(): Promise<void> {
+  const venueName = venueForRun();
+  if (values.vault !== undefined && !VAULT_COMMANDS.includes(cmd)) {
+    throw new Error(
+      `${cmd} is not wired for a vault account; --vault works with ${VAULT_COMMANDS.join(', ')} (docs/VAULT_ACCOUNT.md)`,
+    );
+  }
   switch (cmd) {
     case 'doctor': {
+      if (venueName === 'velocity-devnet') {
+        await solanaDoctor();
+        return;
+      }
       const policy = await loadPolicy();
+      const vault = await loadVault();
       // preflight: the on-chain stop must be off before a live run
       const st = await onChainStop();
       log(`on-chain stop (isStopped ${st.signer}) = ${String(st.stopped)}`);
       if (st.stopped) throw new Error(stoppedMessage(st.signer, values.env));
-      const v = await liveVenue();
+      const v = await liveVenue(vault);
       try {
-        log(`network Tokyo testnet (chain ${String(TOKYO_TESTNET.chainId)}), mode ${v.mode}`);
+        log(`network Tokyo testnet (chain ${String(v.chainId)}), mode ${v.mode}`);
         log(`account ${v.account}, sender ${v.sender}`);
+        if (vault !== undefined) {
+          // Read-only. bind throws when the venue does not trade the vault account through a separate key.
+          const g = vaultGuard(vault, v);
+          g.bind(v);
+          const c = vault.caps;
+          log(
+            `vault account ${vault.vaultAccount} (link model unconfirmed, docs/VAULT_ACCOUNT.md): caps order ${formatDecimal(c.maxOrderNotionalUsd, 18)}, position ${formatDecimal(c.maxPositionNotionalUsd, 18)}, daily ${formatDecimal(c.maxDailyNotionalUsd, 18)} USDso`,
+          );
+          try {
+            const used = await new VaultDayStore(VAULT_COUNTER_ROOT, vault.vaultAccount).view(nowSec());
+            log(`vault daily counter today ${formatDecimal(used, 18)} USDso`);
+          } catch (e) {
+            log(`vault daily counter: unreadable (${e instanceof Error ? e.message : String(e)})`);
+          }
+        }
         log(`gas balance ${formatDecimal(await v.gasBalance(), 18)} STT`);
         const s = await v.snapshot(policy.markets);
         log(
@@ -223,6 +499,19 @@ async function main(): Promise<void> {
             `  ${m.market}: mark ${formatDecimal(m.markPrice, 18)} (${String(age)}s old), imf ${String(m.initialMarginBps)} bps${link}`,
           );
         }
+        // Read-only check for session rule 5 (venueStops): what the reconcile would watch. A failed listing is
+        // printed and does not fail doctor; the rule is off by default.
+        try {
+          const stops = await v.stops(policy.markets);
+          log(`venue stops (stop-losses held by the venue for this account): ${String(stops.length)}`);
+          for (const x of stops) {
+            log(
+              `  ${x.market}: protects ${x.protects}, trigger ${formatDecimal(x.trigger, 18)}, quantity ${x.quantity === 0n ? 'whole position' : x.quantity.toString()} (id ${x.id})`,
+            );
+          }
+        } catch (e) {
+          log(`venue stops: could not be listed (${e instanceof Error ? e.message : String(e)})`);
+        }
         log(`policy ${policyHash(policy)}`);
         const plan = fundingPlan(await v.fundingFacts());
         log(plan.ready ? 'funding: ready for a live run' : 'funding: not ready');
@@ -233,6 +522,22 @@ async function main(): Promise<void> {
       return;
     }
     case 'demo': {
+      if (venueName === 'solana-sim') {
+        if (values.sim !== true || values.live === true) {
+          throw new Error('demo --venue solana-sim runs in memory: use demo --sim --venue solana-sim');
+        }
+        await solanaSimDemo();
+        return;
+      }
+      if (venueName === 'velocity-devnet') {
+        if (values.sim === true) {
+          throw new Error(
+            'demo --venue velocity-devnet is live on Solana devnet; for a run with no network use demo --sim --venue solana-sim',
+          );
+        }
+        await velocityDemo();
+        return;
+      }
       if (values.live === true) await assertNotStopped();
       if (values.sim === values.live) throw new Error('pick one: demo --sim or demo --live');
       const policy = await loadPolicy();
@@ -242,6 +547,7 @@ async function main(): Promise<void> {
       let sim: SimVenue | undefined;
       let clock = nowSec();
       let signerKey: `0x${string}`;
+      const ledger = await requireHostGuard(nowSec());
       if (values.sim === true) {
         sim = new SimVenue(simMarkets(clock), { collateral: usd('40'), now: () => clock, seed: 7 });
         venue = sim;
@@ -254,6 +560,7 @@ async function main(): Promise<void> {
         const r = await runDemo({
           venue,
           policy,
+          ledger,
           journalPath: `${base}.jsonl`,
           signer: privateKeyToAccount(signerKey),
           now: () => (sim === undefined ? nowSec() : clock),
@@ -285,19 +592,28 @@ async function main(): Promise<void> {
     case 'fill': {
       if (values.live === true) await assertNotStopped();
       if (values.sim === values.live) throw new Error('pick one: fill --sim or fill --live');
+      const ledger = await requireHostGuard(nowSec());
       const policy = await loadPolicy();
+      const vault = await loadVault();
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const base = values.out ?? `runs/fill-${values.sim === true ? 'sim' : 'live'}-${stamp}`;
       const clock = nowSec();
       const venue: Venue =
         values.sim === true
-          ? new SimVenue(simMarkets(clock), { collateral: usd('40'), now: () => clock, seed: 7 })
-          : await liveVenue();
+          ? new SimVenue(simMarkets(clock), {
+              collateral: usd('40'),
+              now: () => clock,
+              seed: 7,
+              ...simVault(vault),
+            })
+          : await liveVenue(vault);
       const signerKey = values.sim === true ? generatePrivateKey() : privateKeyFrom(loadEnv(values.env));
       try {
         const r = await runFill({
           venue,
           policy,
+          ledger,
+          ...(vault === undefined ? {} : { vault: vaultGuard(vault, venue) }),
           journalPath: `${base}.jsonl`,
           signer: privateKeyToAccount(signerKey),
           now: values.sim === true ? () => clock : nowSec,
@@ -378,15 +694,23 @@ async function main(): Promise<void> {
     }
     case 'kill': {
       const policy = await loadPolicy();
+      const vault = await loadVault();
       const env = loadEnv(values.env);
-      const v = await liveVenue();
+      const v = await liveVenue(vault);
       try {
         const journal = await Journal.open(
           values.out ?? 'runs/kill.jsonl',
           privateKeyToAccount(privateKeyFrom(env)),
           policyHash(policy),
         );
-        const e = new Engine({ venue: v, policy, journal, now: nowSec });
+        const e = new Engine({
+          venue: v,
+          policy,
+          journal,
+          now: nowSec,
+          ledger: new GuardStore(HOST_GUARD_FILE, HOST_GUARD_DIR),
+          ...(vault === undefined ? {} : { vault: vaultGuard(vault, v) }),
+        });
         const outcome = await e.kill(values.reason ?? 'operator');
         let flat = false;
         try {
@@ -416,20 +740,24 @@ async function main(): Promise<void> {
       return;
     }
     case 'rest': {
+      const ledger = await requireHostGuard(nowSec());
       if (values.live === true) await assertNotStopped();
       const policy = await loadPolicy();
+      const vault = await loadVault();
       const signer =
         values.live === true
           ? privateKeyToAccount(privateKeyFrom(loadEnv(values.env)))
           : privateKeyToAccount(generatePrivateKey());
       const venue: Venue =
         values.live === true
-          ? await liveVenue()
-          : new SimVenue(simMarkets(nowSec()), { collateral: usd('40'), now: nowSec });
+          ? await liveVenue(vault)
+          : new SimVenue(simMarkets(nowSec()), { collateral: usd('40'), now: nowSec, ...simVault(vault) });
       try {
         await runRest({
           venue,
           policy,
+          ledger,
+          ...(vault === undefined ? {} : { vault: vaultGuard(vault, venue) }),
           journalPath: values.out ?? `runs/rest-${venue.mode}-${stamp()}.jsonl`,
           signer,
           now: nowSec,
@@ -445,16 +773,24 @@ async function main(): Promise<void> {
     }
     case 'session': {
       if (values.sim === values.live) throw new Error('pick one: session --sim or session --live');
+      const ledger = await requireHostGuard(nowSec());
       if (values.live === true) await assertNotStopped();
       const policy = await loadPolicy();
+      const vault = await loadVault();
       const env = values.live === true ? loadEnv(values.env) : {};
       const key = values.live === true ? privateKeyFrom(env) : generatePrivateKey();
       let clock = nowSec();
       const sim =
         values.sim === true
-          ? new SimVenue(simMarkets(clock), { collateral: usd('40'), now: () => clock, seed: 7 })
+          ? new SimVenue(simMarkets(clock), {
+              collateral: usd('40'),
+              now: () => clock,
+              seed: 7,
+              ...simVault(vault),
+            })
           : undefined;
-      const venue: Venue = sim ?? (await liveVenue());
+      const venue: Venue = sim ?? (await liveVenue(vault));
+      const vaultG = vault === undefined ? undefined : vaultGuard(vault, venue);
       const base = values.out ?? `runs/session-${venue.mode}-${stamp()}`;
       const seconds = Math.round(Number(values.hours ?? '3') * 3600);
       const callTimeoutSec = Number(values['call-timeout'] ?? '30');
@@ -497,6 +833,8 @@ async function main(): Promise<void> {
         const r = await runSession({
           venue,
           policy,
+          ledger,
+          ...(vaultG === undefined ? {} : { vault: vaultG }),
           journalPath: `${base}.jsonl`,
           statusPath: `${base}.status.json`,
           signer: privateKeyToAccount(key),
@@ -539,6 +877,7 @@ async function main(): Promise<void> {
           closeoutPauseSec: sim === undefined ? 3 : 0,
           rpcGate: rules.rpcGate,
           flatten: rules.flatten,
+          venueStops: rules.venueStops,
         });
         const big = (_k: string, x: unknown): unknown => (typeof x === 'bigint' ? x.toString() : x);
         const summary = {
@@ -590,6 +929,59 @@ async function main(): Promise<void> {
       );
       return;
     }
+    case 'guard-state': {
+      const sub = positionals[1];
+      const store = new GuardStore(HOST_GUARD_FILE, HOST_GUARD_DIR);
+      if (sub === 'init') {
+        const made = await GuardStore.init(HOST_GUARD_FILE, HOST_GUARD_DIR, nowSec());
+        log(`guard state ${made.createdFile ? 'created at' : 'kept at'} ${HOST_GUARD_FILE}`);
+        log(`day file ${made.createdDay ? 'created under' : 'kept under'} ${store.days}`);
+        log(
+          `host pause flag ${made.createdPause ? 'created, not paused, at' : 'kept at'} ${store.pauseFile}`,
+        );
+        log(`Today's count is ${formatDecimal(made.counted, 18)} USDso.`);
+        log(
+          'Init does not lower a count, does not replace an existing file, and does not rearm a chain stop.',
+        );
+        log(`HEAD ${headSha()}`);
+        return;
+      }
+      if (sub === 'status') {
+        log(`HEAD ${headSha()}`);
+        log(`file ${HOST_GUARD_FILE}`);
+        log(`day files ${store.days}`);
+        const flag = await readHostPause(store.pauseFile);
+        log(`host pause flag ${store.pauseFile}: ${flag.state === 'off' ? 'off' : pauseText(flag)}`);
+        if (flag.state !== 'off') process.exitCode = 2;
+        try {
+          const view = await store.view(nowSec());
+          log(
+            `day ${view.day} used ${formatDecimal(view.used, 18)} USDso stop ${view.stopped ? 'on' : 'off'}${view.stopReason === undefined ? '' : ` (${view.stopReason})`}`,
+          );
+          if (view.stopped) process.exitCode = 2;
+        } catch (e) {
+          log(e instanceof Error ? e.message : String(e));
+          process.exitCode = 2;
+        }
+        return;
+      }
+      if (sub === 'pause') {
+        await setHostPause(store.pauseFile, values.reason ?? 'operator', nowSec());
+        log(`host pause flag is on at ${store.pauseFile}: ${values.reason ?? 'operator'}`);
+        log(
+          'No command starts, no session cycle quotes and no opening order is sent until `guard-state resume`.',
+        );
+        log('It does not cancel a resting order by itself and it does not close a position.');
+        return;
+      }
+      if (sub === 'resume') {
+        await clearHostPause(store.pauseFile);
+        log(`host pause flag is off at ${store.pauseFile}`);
+        log('This does not rearm a chain stop and does not clear the local stop.');
+        return;
+      }
+      throw new Error('usage: guard-state status|init|pause [--reason r]|resume');
+    }
     case 'report': {
       const file = positionals[1];
       if (file === undefined) throw new Error('usage: report <summary.json> [--out f.md]');
@@ -618,6 +1010,20 @@ async function main(): Promise<void> {
           : { action: 'rearm', source: 'remote' },
         nowSec(),
       );
+      if (cmd === 'stop') {
+        await GuardStore.tripIfPresent(
+          HOST_GUARD_FILE,
+          HOST_GUARD_DIR,
+          values.reason ?? 'remote stop',
+          nowSec(),
+        );
+      } else {
+        try {
+          await new GuardStore(HOST_GUARD_FILE, HOST_GUARD_DIR).clearFileStop();
+        } catch (e) {
+          if (!(e instanceof GuardStateError) || e.code !== 'missing') throw e;
+        }
+      }
       const r = await anchorJournal(net, key, receiptsAddress(env), journal.receipts);
       log(`${iso()} ${cmd} anchored: journal ${r.journal}, next seq ${r.nextSeq.toString()} (${path})`);
       for (const h of r.txHashes) log(`  ${txUrl(net, h)}`);
@@ -625,6 +1031,7 @@ async function main(): Promise<void> {
     }
     case 'probes': {
       if (values.dry === values.live) throw new Error('pick one: probes --dry or probes --live');
+      const ledger = await requireHostGuard(nowSec());
       if (values.live === true) await assertNotStopped();
       const policy = await loadPolicy();
       const env = values.live === true ? loadEnv(values.env) : {};
@@ -645,6 +1052,7 @@ async function main(): Promise<void> {
         const r = await runProbes({
           venue,
           policy,
+          ledger,
           journal,
           policyHash: ph,
           now: () => (values.dry === true ? clock : nowSec()),
@@ -721,7 +1129,13 @@ async function main(): Promise<void> {
           privateKeyToAccount(key),
           policyHash(policy),
         );
-        engine = new Engine({ venue, policy, journal, now: nowSec });
+        engine = new Engine({
+          venue,
+          policy,
+          journal,
+          now: nowSec,
+          ledger: new GuardStore(HOST_GUARD_FILE, HOST_GUARD_DIR),
+        });
       }
       const snap0 = await venue.snapshot(policy.markets);
       const wsOpts = (label: string) => ({
@@ -732,8 +1146,11 @@ async function main(): Promise<void> {
       const byPool = new Map(
         Object.entries(snap0.markets).map(([name, m]) => [m.pool.toLowerCase(), { ...m, market: name }]),
       );
-      const bank = Object.values(snap0.markets)[0]?.marginBank;
-      if (bank === undefined) throw new Error('no margin bank known');
+      const firstBank = Object.values(snap0.markets)[0]?.marginBank;
+      if (firstBank === undefined) throw new Error('no margin bank known');
+      // somnia_watch is an EVM push: the margin bank and the account must be EVM addresses
+      const bank = evmAddress(firstBank, 'the margin bank');
+      const watched = evmAddress(venue.account, 'the venue account');
       let tripping = false;
       const trip = async (why: string): Promise<void> => {
         log(`${iso()} [react] ${why}`);
@@ -778,10 +1195,15 @@ async function main(): Promise<void> {
         },
       });
       const transport = new WsReactivityTransport(net.wsRpcUrl, 30_000, wsOpts('positions'));
+      const reactor = engine;
+      const listLiquidations = venue.liquidations?.bind(venue);
+      const journalDirs = [
+        ...new Set([HOST_GUARD_DIR, ...(values.out === undefined ? [] : [dirname(values.out)])]),
+      ];
       const g = new PositionGuard({
         transport,
         marginBank: bank,
-        account: venue.account,
+        account: watched,
         policy,
         market: (pool) => {
           const m = byPool.get(pool.toLowerCase());
@@ -796,6 +1218,21 @@ async function main(): Promise<void> {
             `${iso()} [push] PositionUpdated pool ${ev.pool} size ${ev.newSize.toString()} realizedPnl ${formatDecimal(ev.realizedPnl, 18)} | ${v.message}`,
           );
         },
+        // who closed a position that went flat: our own fill (any verified journal on this host), the venue
+        // (liquidation / backstop / ADL rows from its indexer), or unknown. Journaled with --react.
+        onFlat: flatReasonHandler({
+          account: watched,
+          journals: async () => (await Promise.all(journalDirs.map((d) => readJournalDir(d)))).flat(),
+          ...(listLiquidations === undefined ? {} : { liquidations: listLiquidations }),
+          ...(reactor === undefined
+            ? {}
+            : { record: (c) => reactor.recordExternalClose(c, 'position-watch') }),
+          now: nowSec,
+          log: (l) => {
+            log(`${iso()} ${l}`);
+          },
+          classify: { attempts: 3, waitMs: 5000 },
+        }),
         log: (l) => {
           log(`${iso()} ${l}`);
         },
@@ -828,9 +1265,81 @@ async function main(): Promise<void> {
       );
       return;
     }
+    case 'oneshot': {
+      const parsed = parseOneshotArgs({
+        yes: values.yes,
+        sim: values.sim,
+        live: values.live,
+        side: values.side,
+        offsetBps: values['offset-bps'],
+      });
+      if (!parsed.ok) throw new Error(parsed.error);
+      const ledger = await requireHostGuard(nowSec());
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const base = values.out ?? `runs/oneshot-${parsed.sim ? 'sim' : 'live'}-${stamp}`;
+      let clock = nowSec();
+      const venue: Venue = parsed.sim
+        ? new SimVenue(simMarkets(clock), { collateral: usd('2000'), now: () => clock })
+        : await liveVenue();
+      let onChainStopFlag: boolean | undefined = false;
+      if (!parsed.sim) {
+        try {
+          onChainStopFlag = (await onChainStop()).stopped;
+        } catch {
+          onChainStopFlag = undefined;
+        }
+      }
+      const signerKey = parsed.sim ? generatePrivateKey() : privateKeyFrom(loadEnv(values.env));
+      const exact: Approver = async (intent, decision) => {
+        if (!process.stdin.isTTY) return false;
+        const rl = createInterface({ input: process.stdin, output: process.stdout });
+        const a = await rl.question(
+          `${decision.message}\nApprove this exact ${intent.side} ${intent.market} limit ${intent.price.toString()} quantity ${intent.quantity.toString()}? [y/N] `,
+        );
+        rl.close();
+        return a.trim().toLowerCase() === 'y';
+      };
+      try {
+        const r = await runOneshot({
+          venue,
+          policy: ONESHOT_POLICY,
+          journalPath: `${base}.jsonl`,
+          signer: privateKeyToAccount(signerKey),
+          now: () => (parsed.sim ? clock : nowSec()),
+          wait: (sec) => {
+            if (parsed.sim) {
+              clock += sec;
+              return Promise.resolve();
+            }
+            return new Promise((res) => setTimeout(res, sec * 1000));
+          },
+          log,
+          approve: exact,
+          chainId: TOKYO_TESTNET.chainId,
+          onChainStop: onChainStopFlag,
+          // The local stop is not passed in. runOneshot and the engine read the kill journals through the ledger.
+          ledger,
+          side: parsed.side,
+          offsetBps: parsed.offsetBps,
+        });
+        log(`oneshot ${r.phase} sent=${String(r.orderSent)} flat=${String(r.flatConfirmed)}`);
+        for (const reason of r.reasons) log(reason);
+        const done =
+          r.flatConfirmed &&
+          !r.submitUnknown &&
+          (r.phase === 'declined' || r.phase === 'size' || r.phase === 'sent');
+        if (!done) process.exitCode = 2;
+      } finally {
+        await venue.close();
+      }
+      return;
+    }
     default:
       log(
-        'usage: claw-guard <doctor|demo --sim|demo --live|fill --sim|fill --live|verify <journal>|trace <journal>|rest --sim|rest --live|session --sim|session --live|kill|stop|rearm <journal>|watch [--react]|report <summary.json>> [--policy file] [--env file] [--yes]',
+        usageWithVenues(
+          'usage: claw-guard <doctor|demo --sim|demo --live|fill --sim|fill --live|oneshot --sim|--live --side long|short --offset-bps N|guard-state status|init|pause|resume|verify <journal>|trace <journal>|rest --sim|rest --live|session --sim|session --live|kill|stop|rearm <journal>|watch [--react]|report <summary.json>> [--policy file] [--env file] [--yes]',
+          process.env,
+        ),
       );
   }
 }

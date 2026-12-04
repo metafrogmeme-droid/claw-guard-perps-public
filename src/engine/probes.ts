@@ -12,6 +12,7 @@ import type { Journal } from '../receipts/journal.js';
 import { verifyChain, type VerifyResult } from '../receipts/receipt.js';
 import type { CancelResult, PlaceResult, Venue, VenueMarket, VenueSnapshot } from '../venue/types.js';
 import { Engine } from './engine.js';
+import type { OpeningLedger } from '../guard/state.js';
 import { KNOWN_GAPS, PROBE_GROUPS, probeMatrix, type ProbeGroup, type ProbeVariant } from './probe-matrix.js';
 
 export const FENCE_ERROR = 'probe fence: not forwarded';
@@ -35,10 +36,13 @@ export class ProbeFence implements Venue {
   get mode(): Venue['mode'] {
     return this.inner.mode;
   }
-  get account(): `0x${string}` {
+  get chain(): Venue['chain'] {
+    return this.inner.chain;
+  }
+  get account(): string {
     return this.inner.account;
   }
-  get sender(): `0x${string}` {
+  get sender(): string {
     return this.inner.sender;
   }
 
@@ -130,7 +134,7 @@ export interface ProbeRunResult {
   readonly at: number;
   readonly policyHash: Hex;
   readonly signer: Hex;
-  readonly account: Hex;
+  readonly account: string;
   readonly results: readonly ProbeResult[];
   readonly total: number;
   readonly passed: number;
@@ -162,6 +166,7 @@ export interface ProbeRunOptions {
   readonly policyHash: Hex;
   readonly now: () => number;
   readonly log: (line: string) => void;
+  readonly ledger?: OpeningLedger;
   readonly quoteNotional: bigint;
   /** Markets the matrix is built on. Both must be in the policy. */
   readonly btcMarket?: string;
@@ -196,6 +201,8 @@ export async function runProbes(o: ProbeRunOptions): Promise<ProbeRunResult> {
       journal: o.journal,
       now: o.now,
       approve: () => Promise.resolve(false),
+      command: 'probes',
+      ...(o.ledger === undefined ? {} : { ledger: o.ledger }),
     });
     const now = o.now();
     const mem0 = { ...engine.memory, day: utcDay(now) };

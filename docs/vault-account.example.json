@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "chainId": 50383,
+  "vaultAccount": "0x00000000000000000000000000000000000000aa",
+  "caps": {
+    "maxOrderNotionalUsd": "12",
+    "maxPositionNotionalUsd": "30",
+    "maxDailyNotionalUsd": "60"
+  }
+}
