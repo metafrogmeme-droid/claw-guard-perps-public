@@ -45,6 +45,20 @@ Requirements: Node 22.13+, pnpm 10, Foundry (for the contract).
 ```sh
 pnpm install
 pnpm test                          # unit, fuzz and cross-language tests, no network
+```
+
+Solana (Velocity, simulated) first. This in-memory run walks a scripted agent through the liquidation
+guard, the transaction guard, the keeper and the kill switch, then writes receipts and an HTML trace.
+The Solana path is simulated; the live Velocity send has not been signed or run. Details:
+[docs/SOLANA.md](docs/SOLANA.md).
+
+```sh
+CGP_SOLANA=1 pnpm cli demo --sim --venue solana-sim
+```
+
+dreamDEX on Somnia Tokyo testnet is the second venue:
+
+```sh
 pnpm cli demo --sim                # simulated venue: scripted agent + band maker, receipts + HTML trace
 cp .env.example ~/.config/claw-guard-perps/env && chmod 600 ~/.config/claw-guard-perps/env  # fill PRIVATE_KEY
 pnpm cli doctor                    # network, gas, margin, marks, link status, venue stops, funding plan
