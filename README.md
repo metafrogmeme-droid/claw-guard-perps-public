@@ -125,10 +125,9 @@ Live on [@RUNECLAW_AI](https://x.com/RUNECLAW_AI) (5 Nov 2026):
 2. [Proof](https://x.com/RUNECLAW_AI/status/2118411011556336020) — signed, hash-chained receipts anchored on Somnia
 3. [Kill switch](https://x.com/RUNECLAW_AI/status/2118411025544286651) — Somnia Reactivity stop cancels resting orders
 
-Pitch video (2:46, simulated Solana demo): https://github.com/metafrogmeme-droid/claw-guard-perps-public/blob/main/docs/media/claw-guard-perps-solana-pitch.mp4
+[![Claw Guard Perps pitch video (2:46, simulated Solana demo)](docs/media/claw-guard-perps-solana-pitch-thumb.png)](https://cdn.jsdelivr.net/gh/metafrogmeme-droid/claw-guard-perps-public@8b76f42ab87dda9fcd62d47f61f4d4e5eae28e32/docs/media/claw-guard-perps-solana-pitch.mp4)
 
-Existing product demo (dreamDEX on Somnia Tokyo testnet): https://youtu.be/LDJDGLHcAAM
-
+**Pitch video (2:46, simulated Solana demo):** [watch in browser](https://cdn.jsdelivr.net/gh/metafrogmeme-droid/claw-guard-perps-public@8b76f42ab87dda9fcd62d47f61f4d4e5eae28e32/docs/media/claw-guard-perps-solana-pitch.mp4) · [file in repo](https://github.com/metafrogmeme-droid/claw-guard-perps-public/blob/main/docs/media/claw-guard-perps-solana-pitch.mp4)
 
 ## Licence
 
